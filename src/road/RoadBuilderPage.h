@@ -4,8 +4,11 @@
 #include "RoadBuilder.h"
 
 #include <QHash>
+#include <QPointer>
 #include <QString>
 #include <QWidget>
+
+#include <functional>
 
 class QButtonGroup;
 class QCheckBox;
@@ -18,11 +21,14 @@ class QListWidget;
 class QPushButton;
 class QSpinBox;
 class QToolButton;
+class QTimer;
 
 namespace ArtistTool
 {
 
 class AssetField;
+class RoadPresetBar;
+class RoadSurfaceEditor;
 class SurfaceFilterButton;
 
 // "Road" tool page: the current road (create, add points, smooth / corner points,
@@ -31,12 +37,12 @@ class SurfaceFilterButton;
 class RoadBuilderPage final : public QWidget
 {
 public:
-	explicit RoadBuilderPage(QWidget *parent = nullptr);
+	explicit RoadBuilderPage(QWidget *parent = nullptr, bool standalone = false);
 	~RoadBuilderPage() override;
 
 	// Stops adding points and the drawing of the road.
 	void stop();
-	// Forgets the remembered conveniences of the page (the hotkeys list, Snap After
+	// Forgets the remembered conveniences of the page (the overlay, Snap After
 	// Release). The settings of the roads are kept in the roads themselves.
 	void resetSettings();
 
@@ -48,6 +54,10 @@ protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
+	const bool standalone_;
 	void build_ui();
 	QWidget *build_road_group();
 	QWidget *build_shape_group();
@@ -55,6 +65,11 @@ private:
 	QWidget *build_texture_group();
 	QWidget *build_color_group();
 	QWidget *build_output_group();
+	QWidget *build_terrain_group(bool points);
+	void refresh_terrain();
+	void refresh_resolution(bool force = false);
+	QToolButton *add_number_field(QGridLayout *grid, int row, int side, QWidget *label, QWidget *field,
+		const std::function<void()> &reset, QVector<QWidget *> *group = nullptr);
 	QWidget *build_bend_block();
 	// The two axes of the bent meshes can not be the same: the other one takes the
 	// axis the picked one has left.
@@ -67,6 +82,8 @@ private:
 	QDoubleSpinBox *make_spin_box(double minimum, double maximum, double step, int decimals,
 		const QString &tooltip);
 
+	QToolButton *makePointReset(QDoubleSpinBox *field);
+
 	void load_settings();
 	void save_settings() const;
 
@@ -75,13 +92,25 @@ private:
 	void refresh();
 	// The vertex color views in "In the viewport" only while the road has the colors.
 	void refresh_view_items(bool colors);
+	int current_road_row() const;
 	void rescan_roads();
 	void refresh_roads(bool rescan_if_missing = true);
 	void browse_folder();
 	void generate();
+	void syncOverlay();
+	void makeOverlay(QWidget *viewport);
+	void layoutOverlay(const QWidget *scene);
+	QToolButton *overlay_enabled_{};
+	QTimer *overlay_timer_{};
+	QPointer<QWidget> overlay_;
+	QPointer<QLabel> overlay_keys_;
+	QVector<std::function<void()>> overlay_sync_;
+	int previous_view_{-1};
+	bool overlay_active_{};
 
 	Localization loc_;
 	RoadBuilder *builder_{nullptr};
+	RoadPresetBar *presets_{nullptr};
 	QString message_;
 	// Set while the controls are being filled from the tool, so that they do not
 	// write the same values back.
@@ -92,6 +121,8 @@ private:
 
 	QLabel *road_label_{nullptr};
 	QListWidget *roads_list_{nullptr};
+	QToolButton *previous_road_{nullptr};
+	QToolButton *next_road_{nullptr};
 	QVector<RoadInfo> roads_;
 	int missing_road_id_{0};
 	int shown_road_id_{0};
@@ -108,14 +139,18 @@ private:
 	// Number fields that keep a narrow width of their own, see eventFilter().
 	QVector<QWidget *> narrow_fields_;
 	QCheckBox *closed_{nullptr};
+	QCheckBox *cut_clusters_{nullptr};
+	QCheckBox *cut_clutter_{nullptr};
+	QSpinBox *cut_bit_{nullptr};
+	QDoubleSpinBox *cut_margin_{nullptr};
+	QDoubleSpinBox *cut_height_{nullptr};
+	QVector<QWidget *> cut_shared_fields_, cut_clutter_fields_;
 	QPushButton *reset_settings_button_{nullptr};
 	// Clone the current road, remove its curve only, remove it all.
 	QToolButton *clone_road_button_{nullptr};
 	QToolButton *remove_curve_button_{nullptr};
 	QToolButton *remove_road_button_{nullptr};
 	// The parent of the new roads.
-	QLabel *parent_label_{nullptr};
-	QToolButton *parent_clear_button_{nullptr};
 
 	QDoubleSpinBox *width_{nullptr};
 	QSpinBox *columns_{nullptr};
@@ -128,7 +163,14 @@ private:
 	QGridLayout *shape_layout_{nullptr};
 	// The grid under the "More" header, folded by default.
 	QGridLayout *shape_more_layout_{nullptr};
+	QGridLayout *texture_layout_{nullptr};
+	QGridLayout *cut_layout_{nullptr};
+	QGridLayout *result_layout_{nullptr};
+	QGridLayout *distance_layout_{nullptr};
 	QToolButton *shape_more_header_{nullptr};
+	QToolButton *texture_header_{nullptr};
+	QToolButton *mask_header_{nullptr};
+	QToolButton *distance_header_{nullptr};
 	QHash<QWidget *, QVector<QWidget *>> shape_fields_;
 	int shape_bent_{-1};
 	QCheckBox *snap_to_ground_{nullptr};
@@ -140,7 +182,6 @@ private:
 	QDoubleSpinBox *uv_length_{nullptr};
 	QDoubleSpinBox *uv_width_{nullptr};
 	QDial *uv_rotation_{nullptr};
-	QLabel *uv_rotation_value_{nullptr};
 
 	// Vertex Color: the checkbox and the rows of the channels, shown while it is on.
 	QCheckBox *vertex_colors_{nullptr};
@@ -150,6 +191,7 @@ private:
 	QDoubleSpinBox *color_end_fade_{nullptr};
 	QButtonGroup *color_green_{nullptr};
 	QDoubleSpinBox *color_noise_size_{nullptr};
+	QDoubleSpinBox *color_noise_clip_{nullptr};
 
 	QButtonGroup *output_{nullptr};
 	// The rows of the decal settings, shown only for a decal.
@@ -193,6 +235,34 @@ private:
 	AssetField *folder_field_{nullptr};
 
 	// What is drawn over the road in the viewport (RoadView).
+	struct SmoothingFields
+	{
+		QWidget *group{};
+		QGridLayout *layout{};
+		struct Field
+		{
+			double RoadSmoothing::*member;
+			QWidget *label;
+			QDoubleSpinBox *spin;
+			QToolButton *reset;
+		};
+		QVector<Field> fields;
+		QLabel *falloff_label{};
+		bool adaptive{true};
+	};
+	SmoothingFields terrain_fields_, point_terrain_fields_;
+	QToolButton *terrain_header_{};
+	QToolButton *surface_header_{};
+	RoadSurfaceEditor *surface_editor_{};
+	QComboBox *terrain_mode_{}, *terrain_layer_{};
+	QWidget *layer_row_{}, *resolution_row_{};
+	QComboBox *resolution_{};
+	QLabel *layer_title_{}, *resolution_title_{}, *map_size_{};
+	std::optional<QPointF> map_anchor_;
+	int resolution_road_{};
+	QCheckBox *terrain_override_{};
+	QPushButton *terrain_refresh_{};
+	QLabel *terrain_stats_{}, *terrain_legend_{};
 	QComboBox *view_{nullptr};
 	// The view the user picked: a vertex color one is kept while the road has no colors
 	// (the grid is shown then) and comes back with them.
@@ -202,7 +272,7 @@ private:
 	QLabel *stats_label_{nullptr};
 	QPushButton *generate_button_{nullptr};
 	QLabel *status_label_{nullptr};
-	QToolButton *hotkeys_header_{nullptr};
+	QHash<QString, QToolButton *> sections_;
 };
 
 } // namespace ArtistTool

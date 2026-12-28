@@ -142,9 +142,6 @@ void ClutterUnpackPage::build_ui()
 	// icon of the clutter type.
 	selection_tree_->setAlternatingRowColors(true);
 	selection_tree_->setIconSize(QSize(16, 16));
-	selection_tree_->setStyleSheet(QString::fromUtf8(
-		"QTreeWidget { background-color: #26282b; alternate-background-color: #303338; }"
-		"QTreeWidget::item { padding: 3px 2px; }"));
 
 	// Both icons are built into the editor, so the plugin needs no image files of its
 	// own: one for mesh clutters and clusters, one for node (world) clutters.
@@ -175,6 +172,8 @@ void ClutterUnpackPage::build_ui()
 	QGroupBox *options_group = new QGroupBox(uiText("Options", "Настройки"));
 	options_widget_ = options_group;
 	QFormLayout *options_layout = new QFormLayout(options_group);
+	options_layout->setHorizontalSpacing(8);
+	options_layout->setVerticalSpacing(6);
 
 	// One of three, as a row of radio buttons.
 	const QString source_mode_tooltip = loc_.tip(
@@ -256,11 +255,10 @@ void ClutterUnpackPage::build_ui()
 
 	// Run.
 	QHBoxLayout *buttons_layout = new QHBoxLayout;
-	// The main button of the page: larger than the rest, like Start placing of the
-	// Object Placer, and blue (gray while there is nothing to unpack).
+	buttons_layout->setSpacing(4);
 	unpack_button_ = new QPushButton(uiText("Unpack", "Распаковать"));
-	unpack_button_->setMinimumHeight(36);
-	unpack_button_->setStyleSheet(primaryButtonStyle());
+	unpack_button_->setMinimumHeight(30);
+	unpack_button_->setProperty("artistAction", "accent");
 	unpack_button_->setIcon(QIcon(QString::fromUtf8(":/images/mods/icon_object_mode.png")));
 	unpack_button_->setIconSize(QSize(24, 24));
 	unpack_button_->setToolTip(loc_.tip(
@@ -273,7 +271,7 @@ void ClutterUnpackPage::build_ui()
 		"ваша камера не сдвигается и сама возвращается обратно.\n"
 		"Отменяется через Ctrl+Z."));
 	cancel_button_ = new QPushButton(uiText("Cancel", "Отмена"));
-	cancel_button_->setMinimumHeight(36);
+	cancel_button_->setMinimumHeight(30);
 	cancel_button_->setIcon(QIcon(QString::fromUtf8(":/images/icon_delete_cross.png")));
 	cancel_button_->setIconSize(QSize(16, 16));
 	cancel_button_->setToolTip(loc_.tip(

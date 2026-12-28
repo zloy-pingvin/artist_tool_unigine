@@ -1,4 +1,5 @@
 #include "BakeCore.h"
+#include "BakeOutput.h"
 #include "BakeGpu.h"
 #include "UndoActions.h"
 
@@ -12,6 +13,7 @@
 #include <UnigineMathLib.h>
 #include <UnigineMesh.h>
 #include <UnigineNodes.h>
+#include <UnigineStreams.h>
 #include <UnigineWorld.h>
 #include <UnigineXml.h>
 
@@ -80,29 +82,27 @@ bool isGuidPath(const String &path)
 
 String pathDir(const String &path)
 {
-	int pos = -1;
-	for (int i = 0; i < path.size(); i++)
-		if (path[i] == '/' || path[i] == '\\')
-			pos = i;
-	if (pos < 0)
-		return String("");
-	return path.substr(0, pos + 1);
+	const auto dir = std::filesystem::u8path(path.replace('\\', '/').get()).parent_path();
+	return dir.empty() ? String() : String((dir / "").generic_u8string().c_str());
 }
 
 String pathBaseName(const String &path)
 {
-	int slash = -1;
-	for (int i = 0; i < path.size(); i++)
-		if (path[i] == '/' || path[i] == '\\')
-			slash = i;
-	String name = path.substr(slash + 1);
-	int dot = -1;
-	for (int i = 0; i < name.size(); i++)
-		if (name[i] == '.')
-			dot = i;
-	if (dot > 0)
-		name = name.substr(0, dot);
-	return name;
+	return String(std::filesystem::u8path(path.replace('\\', '/').get()).stem().u8string().c_str());
+}
+
+// Paths already resolved to source assets. Compare aliases, hardlinks and the actual
+// case sensitivity of the volume.
+bool sameAsset(const String &a, const String &b)
+{
+	if (a == b) return true;
+	if (a.empty() || b.empty()) return false;
+	const auto guid = FileSystem::getGUID(a.get());
+	if (guid.isValid() && guid == FileSystem::getGUID(b.get())) return true;
+	const auto root = std::filesystem::u8path(Engine::get()->getDataPath());
+	std::error_code ec;
+	return std::filesystem::equivalent(root / std::filesystem::u8path(a.get()),
+		root / std::filesystem::u8path(b.get()), ec);
 }
 
 //------------------------------------------------------------------------------
@@ -878,6 +878,8 @@ std::vector<DecalSample> collectDecals(const Vec3 &origin, const vec3 &hiMin, co
 		{
 			if (m->findParameter("albedo_color") >= 0)
 				s.albedoColor = m->getParameterFloat4("albedo_color");
+			else if (m->findParameter("albedo") >= 0)
+				s.albedoColor = m->getParameterFloat4("albedo"); // decal_base in 2.22
 			if (m->findParameter("uv_transform") >= 0)
 				s.uvTransform = m->getParameterFloat4("uv_transform");
 			s.albedo = loadTexture(m->getTexturePath("albedo"), textureCache);
@@ -1036,7 +1038,7 @@ int applyDecals(const std::vector<DecalSample> &decals, const vec3 &worldHit, ve
 //------------------------------------------------------------------------------
 
 Result bake(const std::vector<BakeGroup> &groups,
-	const Settings &settings, const ProgressFn &progress)
+	const Settings &settings, const ProgressFn &progress, const ConfirmOverwrite &confirm)
 {
 	Result result;
 	// Everything is baked about the first low-poly part (see relativeTransform()).
@@ -1898,6 +1900,8 @@ Result bake(const std::vector<BakeGroup> &groups,
 	{
 		if (surfHit[si] <= 0)
 			continue;
+		result.surfaceSamples += surfHit[si];
+		result.gpuSamples += surfGpu[si];
 		// measure the capture image itself and the atlasUV range used to sample
 		// it: separates "the capture came back black" from "the bake sampled the
 		// wrong place in a good capture"
@@ -2093,7 +2097,7 @@ Result bake(const std::vector<BakeGroup> &groups,
 	// The maps are written over whatever has their names: never over a texture the
 	// high-poly itself uses (its own statue_n.png next to it, when the name is "statue").
 	{
-		std::set<std::string> highTextures;
+		std::set<std::string> highTextures; // deduplicate expensive filesystem comparisons
 		for (const BakeGroup &g : groups)
 			for (const Ptr<ObjectMeshStatic> &high : g.highs)
 				for (int s = 0; high && s < high->getNumSurfaces(); s++)
@@ -2111,7 +2115,8 @@ Result bake(const std::vector<BakeGroup> &groups,
 		for (const auto &output : outputs)
 		{
 			const String target = virtualDir + baseName + output.second + ".png";
-			if (output.first && highTextures.count(target.get()))
+			if (output.first && std::any_of(highTextures.begin(), highTextures.end(),
+				[&](const std::string &path) { return sameAsset(path.c_str(), target); }))
 				return fail("A baked map would overwrite a texture of the high-poly: give the bake another name.");
 		}
 	}
@@ -2122,13 +2127,6 @@ Result bake(const std::vector<BakeGroup> &groups,
 	// To temp files first; the old maps go only when all the new ones are there. A map that can not be
 	// written leaves the set as it was: a material must not get old maps and new ones mixed.
 	namespace fs = std::filesystem;
-	struct WrittenMap
-	{
-		fs::path temp;
-		fs::path target;
-		String *out;
-		String virtualPath;
-	};
 	std::vector<WrittenMap> writtenMaps;
 	const auto removeTemps = [&writtenMaps]() {
 		std::error_code ec;
@@ -2141,57 +2139,6 @@ Result bake(const std::vector<BakeGroup> &groups,
 		return fail(msg);
 	};
 	// What can not be replaced puts back those already replaced.
-	const auto replaceMaps = [&writtenMaps]() -> bool {
-		std::vector<fs::path> oldCopies(writtenMaps.size());
-		const auto removeOldCopies = [&oldCopies]() {
-			std::error_code ec;
-			for (const fs::path &copy : oldCopies)
-				if (!copy.empty())
-					fs::remove(copy, ec);
-		};
-		for (size_t i = 0; i < writtenMaps.size(); i++)
-		{
-			std::error_code ec;
-			if (!fs::exists(writtenMaps[i].target, ec))
-				continue;
-			oldCopies[i] = writtenMaps[i].temp;
-			oldCopies[i] += ".old";
-			fs::copy_file(writtenMaps[i].target, oldCopies[i], fs::copy_options::overwrite_existing, ec);
-			if (ec)
-			{
-				Log::error("Baker: failed to keep a copy of \"%s\": %s\n", writtenMaps[i].target.u8string().c_str(), ec.message().c_str());
-				removeOldCopies();
-				return false;
-			}
-		}
-		for (size_t i = 0; i < writtenMaps.size(); i++)
-		{
-			std::error_code ec;
-			fs::copy_file(writtenMaps[i].temp, writtenMaps[i].target, fs::copy_options::overwrite_existing, ec);
-			if (!ec)
-				continue;
-			Log::error("Baker: failed to copy texture to \"%s\": %s\n", writtenMaps[i].target.u8string().c_str(), ec.message().c_str());
-			for (size_t back = 0; back <= i; back++)
-			{
-				std::error_code backError;
-				if (!oldCopies[back].empty())
-					fs::copy_file(oldCopies[back], writtenMaps[back].target, fs::copy_options::overwrite_existing, backError);
-				else
-					fs::remove(writtenMaps[back].target, backError);
-				if (backError)
-					Log::error("Baker: failed to put \"%s\" back: %s\n", writtenMaps[back].target.u8string().c_str(), backError.message().c_str());
-			}
-			removeOldCopies();
-			return false;
-		}
-		removeOldCopies();
-		for (const WrittenMap &map : writtenMaps)
-		{
-			*map.out = map.virtualPath;
-			Log::message("Baker: saved \"%s\"\n", map.target.u8string().c_str());
-		}
-		return true;
-	};
 	auto writeImage = [&](const char *postfix, int channels, const std::vector<float> &data,
 						  int stride, String &outVirtual, bool sixteenBit = false) -> bool {
 		ImagePtr img = Image::create();
@@ -2282,11 +2229,29 @@ Result bake(const std::vector<BakeGroup> &groups,
 			return failWriting("Failed to save the normal map.");
 	}
 
-	if (!replaceMaps())
-		return failWriting("Failed to write the baked textures: the old ones stay.");
+	// Process a Cancel queued during PNG encoding before touching any target.
+	std::vector<String> existing;
+	for (const auto &map : writtenMaps)
+	{
+		std::error_code ec;
+		if (fs::exists(map.target, ec)) existing.push_back(map.virtualPath);
+		if (ec) return failWriting("Cannot inspect the output texture.");
+	}
+	if (!progress(99, "Finalizing textures...") || !confirm(existing))
+	{
+		removeTemps();
+		result.cancelled = true;
+		return result;
+	}
+	String recoveryPaths;
+	if (!replaceMaps(writtenMaps, recoveryPaths))
+	{
+		const String error = String("Failed to write the baked textures.")
+			+ (recoveryPaths.empty() ? String() : String(" Manual recovery required:") + recoveryPaths);
+		return failWriting(error.get());
+	}
 	removeTemps();
 
-	progress(100, "Done");
 	result.success = true;
 	Log::message("Baker: done. albedo=\"%s\" shading=\"%s\" normal=\"%s\" emission=\"%s\"\n",
 		result.albedoPath.get(), result.shadingPath.get(), result.normalPath.get(),
@@ -2329,21 +2294,38 @@ void assignMaterial(const std::vector<BakeGroup> &groups, Result &result)
 		&& !strcmp(baseName.get() + baseName.size() - suffixLen, source->suffix))
 		baseName = baseName.substr(0, baseName.size() - int(suffixLen));
 
-	// The maps go only into the material the Baker made for this set, <name>_baked.mat. Any
-	// other material may be used by other objects of the project and is not touched on disk.
-	// A material of a previous bake is told by the maps of this set in it, and is used again. A file of
-	// that name without them is somebody else's, made by hand: the next free name is taken then.
-	const auto has_maps_of_set = [&baseName](const MaterialPtr &material) {
-		const char *const map_slots[][2] = {{"albedo", "_alb"}, {"shading", "_sh"}, {"normal", "_n"}, {"emission", "_e"}};
-		for (const auto &slot : map_slots)
-		{
-			if (material->findTexture(slot[0]) < 0)
-				continue;
-			const String current = resolveAssetPath(material->getTexturePath(slot[0]));
-			if (!current.empty() && pathBaseName(current) == baseName + slot[1])
-				return true;
-		}
+	const auto belongsToSet = [&](const String &current, const char *suffix) {
+		return sameAsset(current, virtualDir + baseName + suffix + ".png");
+	};
+	const auto usedByHigh = [&](const MaterialPtr &material) {
+		for (const BakeGroup &g : groups)
+			for (const auto &high : g.highs)
+				for (int s = 0; high && s < high->getNumSurfaces(); ++s)
+				{
+					const MaterialPtr sourceMaterial = high->getMaterial(s);
+					if (sourceMaterial && sourceMaterial->getGUID() == material->getGUID()) return true;
+				}
 		return false;
+	};
+	const MaterialPtr previous = firstLow->getNumSurfaces() ? firstLow->getMaterial(0) : MaterialPtr();
+	// A matching filename alone says nothing about ownership. Only update the
+	// current low's own material, and only if all its non-default maps fit this set.
+	const auto canReuse = [&](const MaterialPtr &material) {
+		if (!previous || material->getGUID() != previous->getGUID() || material->isBase()
+			|| !material->canSave() || !material->isEditable() || usedByHigh(material)) return false;
+		const char *const slotsOfSet[][2] = {{"albedo", "_alb"}, {"shading", "_sh"}, {"normal", "_n"}, {"emission", "_e"}};
+		bool matched = false;
+		for (const auto &slot : slotsOfSet)
+		{
+			const int texture = material->findTexture(slot[0]);
+			// Partial bakes leave the unrelated maps inherited from the original material.
+			if (texture < 0 || !material->isTextureOverridden(texture)) continue;
+			const String current = resolveAssetPath(material->getTexturePath(slot[0]));
+			if (current.empty() || !strncmp(current.get(), "core/", 5)) continue;
+			if (!belongsToSet(current, slot[1])) return false;
+			matched = true;
+		}
+		return matched;
 	};
 	String matPath;
 	MaterialPtr mat;
@@ -2351,32 +2333,26 @@ void assignMaterial(const std::vector<BakeGroup> &groups, Result &result)
 	{
 		matPath = virtualDir + baseName + "_baked" + (number > 1 ? String::format("_%d", number) : String()) + ".mat";
 		mat = Materials::findMaterialByPath(matPath.get());
-		const bool exists = mat || FileSystem::isFileExist(matPath.get());
-		if (!mat && exists)
-			mat = Materials::loadMaterial(matPath.get());
-		if (!exists || (mat && has_maps_of_set(mat)))
+		std::error_code ec;
+		const auto file = std::filesystem::u8path(Engine::get()->getDataPath()) / std::filesystem::u8path(matPath.get());
+		const bool exists = mat || FileSystem::isFileExist(matPath.get()) || std::filesystem::exists(file, ec);
+		if (ec)
+		{
+			Log::error("Baker: cannot check material \"%s\": %s\n", matPath.get(), ec.message().c_str());
+			return;
+		}
+		if (!exists || (mat && canReuse(mat)))
 			break;
 	}
-	if (!mat || mat->isBase())
+	const bool create = !mat;
+	if (create)
 	{
 		// The first bake of this set: the low-poly gets a material of its own, a child of the
 		// one it has, so that the maps left out of the bake and its settings stay. Not of a
 		// material the high-poly uses too (one imported material for both, a mesh baked onto
 		// itself): that one holds the look the bake has just taken over from the high-poly.
-		MaterialPtr parent = firstLow->getMaterial(0);
-		if (parent && !parent->isBase())
-		{
-			bool sharedWithHigh = false;
-			for (const BakeGroup &g : groups)
-				for (const Ptr<ObjectMeshStatic> &high : g.highs)
-					for (int s = 0; high && s < high->getNumSurfaces() && !sharedWithHigh; s++)
-					{
-						const MaterialPtr hm = high->getMaterial(s);
-						sharedWithHigh = hm && hm->getGUID() == parent->getGUID();
-					}
-			if (sharedWithHigh)
-				parent = MaterialPtr();
-		}
+		MaterialPtr parent = previous;
+		if (parent && !parent->isBase() && usedByHigh(parent)) parent = MaterialPtr();
 		if (!parent)
 			parent = Materials::findManualMaterial("mesh_base");
 		if (!parent)
@@ -2387,34 +2363,16 @@ void assignMaterial(const std::vector<BakeGroup> &groups, Result &result)
 			return;
 		}
 		mat = parent->inherit();
-		if (!mat || !mat->createMaterialFile(matPath.get()))
-		{
-			Log::error("Baker: failed to create material file \"%s\"\n", matPath.get());
-			return;
-		}
+		if (!mat) return;
 	}
-	result.materialPath = matPath;
-
-	// All the surfaces of all the parts share it (the other surfaces of the first part too:
-	// they may have other materials). A step of the history, which also tells the editor the
-	// world has changed: Ctrl+Z gives every surface the material it had; the files stay.
-	ArtistTool::SetMaterialsAction *assign = new ArtistTool::SetMaterialsAction;
-	for (const BakeGroup &g : groups)
-		for (const Ptr<ObjectMeshStatic> &low : g.lows)
-		{
-			bool changes = false;
-			for (int s = 0; s < low->getNumSurfaces() && !changes; s++)
-			{
-				const MaterialPtr current = low->getMaterial(s);
-				changes = !current || current->getGUID() != mat->getGUID();
-			}
-			if (changes)
-				assign->set(low, mat->getGUID());
-		}
-	if (assign->isEmpty())
-		delete assign;
-	else
-		::UnigineEditor::Undo::apply(assign);
+	// Stage changes on a not-yet-file-backed child for the first bake. For a
+	// re-bake retain a snapshot so a failed save does not alter the live material.
+	const BlobPtr snapshot = Blob::create();
+	if (!create && !mat->saveState(snapshot, true))
+	{
+		Log::error("Baker: cannot preserve material \"%s\"\n", matPath.get());
+		return;
+	}
 
 	// The maps are baked to the UV0 of the low-poly as it is: the tiling and the offset
 	// the material had would repeat or shift them. But it is one for all the maps of the
@@ -2427,15 +2385,13 @@ void assignMaterial(const std::vector<BakeGroup> &groups, Result &result)
 		const String current = resolveAssetPath(mat->getTexturePath(slot));
 		if (current.empty() || !strncmp(current.get(), "core/", 5))
 			return true; // the default texture of the base material: nothing to tile
-		const String name = pathBaseName(current);
-		const String bakedName = baseName + suffix;
-		return name == bakedName;
+		return belongsToSet(current, suffix);
 	};
 	if (mat->findParameter("uv_transform") >= 0)
 	{
 		const vec4 identity(1.0f, 1.0f, 0.0f, 0.0f);
 		if (baked_or_none("albedo", result.albedoPath, "_alb") && baked_or_none("shading", result.shadingPath, "_sh")
-			&& baked_or_none("normal", result.normalPath, "_n"))
+			&& baked_or_none("normal", result.normalPath, "_n") && baked_or_none("emission", result.emissionPath, "_e"))
 			mat->setParameterFloat4("uv_transform", identity);
 		else if (mat->getParameterFloat4("uv_transform") != identity)
 			result.uvTransformKept = true;
@@ -2472,7 +2428,35 @@ void assignMaterial(const std::vector<BakeGroup> &groups, Result &result)
 		if (mat->findParameter("emission_scale") >= 0)
 			mat->setParameterFloat("emission_scale", result.emissionScale);
 	}
-	mat->save();
+	if (!(create ? mat->createMaterialFile(matPath.get()) : mat->save()))
+	{
+		snapshot->seekSet(0);
+		if (!create && !mat->restoreState(snapshot, true))
+			Log::error("Baker: cannot restore material \"%s\"\n", matPath.get());
+		Log::error("Baker: cannot save material \"%s\"\n", matPath.get());
+		return;
+	}
+	result.materialPath = matPath;
+	// All the surfaces of all the parts share it (the other surfaces of the first part too:
+	// they may have other materials). A step of the history, which also tells the editor the
+	// world has changed: Ctrl+Z gives every surface the material it had; the files stay.
+	ArtistTool::SetMaterialsAction *assign = new ArtistTool::SetMaterialsAction;
+	for (const BakeGroup &g : groups)
+		for (const Ptr<ObjectMeshStatic> &low : g.lows)
+		{
+			bool changes = false;
+			for (int s = 0; s < low->getNumSurfaces() && !changes; s++)
+			{
+				const MaterialPtr current = low->getMaterial(s);
+				changes = !current || current->getGUID() != mat->getGUID();
+			}
+			if (changes)
+				assign->set(low, mat->getGUID());
+		}
+	if (assign->isEmpty())
+		delete assign;
+	else
+		::UnigineEditor::Undo::apply(assign);
 	Log::message("Baker: material \"%s\" updated\n", result.materialPath.get());
 }
 
@@ -2803,27 +2787,5 @@ String createSkewMask(const Ptr<ObjectMeshStatic> &low, int size, String &error)
 	return virtualPath;
 }
 
-void assignSkewMask(const Ptr<ObjectMeshStatic> &low, const char *virtualPath)
-{
-	if (!low || !virtualPath || !*virtualPath)
-		return;
-	// assign into the slot the editor's Texture Editor paints; must run AFTER
-	// the asset is imported, otherwise the engine cannot resolve the path.
-	// Use the guid:// form — that is what the editor stores on manual assignment.
-	String assignPath = virtualPath;
-	UGUID guid = FileSystem::getGUID(virtualPath);
-	if (guid.isValid())
-		assignPath = String("guid://") + String(guid.makeString().get());
-	for (int s = 0; s < low->getNumSurfaces(); s++)
-	{
-		// enable FIRST: the path setter may be a no-op on a disabled slot
-		low->setSurfaceCustomTextureEnabled(true, s);
-		low->setSurfaceCustomTextureMode(ObjectMeshStatic::SURFACE_CUSTOM_TEXTURE_MODE_UNIQUE, s);
-		low->setSurfaceCustomTexturePath(assignPath.get(), s);
-		Log::message("Baker: surface %d custom texture set to \"%s\", read back: enabled=%d path=\"%s\"\n",
-			s, assignPath.get(), int(low->isSurfaceCustomTextureEnabled(s)),
-			low->getSurfaceCustomTexturePath(s));
-	}
-}
 
 } // namespace BakeCore

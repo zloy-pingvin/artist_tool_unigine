@@ -9,6 +9,15 @@
 #include <UnigineViewport.h>
 
 #include <algorithm>
+#include <numeric>
+#include <chrono>
+#include <thread>
+
+#ifdef _WIN32
+# include <windows.h>
+#elif defined(__linux__)
+# include <dlfcn.h>
+#endif
 #include <atomic>
 #include <cmath>
 #include <memory>
@@ -21,9 +30,41 @@ using namespace Unigine::Math;
 namespace BakeGpu
 {
 
-// The readbacks requested and not delivered yet: their callbacks are code of the plugin
-// the engine is still to call (see transfersInFlight()).
+// The engine owns each callback until swap, or destroys it without calling
+// it when a transfer is rejected. Track that lifetime, not just invocations.
 static std::atomic<int> g_transfers_in_flight{0};
+
+void readback(const TexturePtr &texture, std::function<void(ImagePtr)> receive)
+{
+	struct Ticket
+	{
+		Ticket() { ++g_transfers_in_flight; }
+		~Ticket() { --g_transfers_in_flight; }
+	};
+	Render::transferTextureToImage(MakeCallback([ticket = std::make_shared<Ticket>(), receive](ImagePtr image) {
+		(void)ticket;
+		receive(image ? Image::create(image) : ImagePtr());
+	}), texture);
+}
+
+// An external unload cannot be vetoed in Plugin::shutdown. This is the last
+// resort when an external caller unloads a DLL whose code is still on the
+// stack or owned by the renderer. A normal reload never takes this path.
+void retainModuleForShutdown(const char *reason)
+{
+	static bool retained = false;
+	if (retained) return;
+#ifdef _WIN32
+	HMODULE module = nullptr;
+	retained = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+		reinterpret_cast<LPCWSTR>(&g_transfers_in_flight), &module) != FALSE;
+#elif defined(__linux__)
+	Dl_info info{};
+	retained = dladdr(&g_transfers_in_flight, &info) && dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
+#endif
+	Log::error("Artist Tools: %s during unload. Module retention: %s. Restart the editor before updating the plugin.\n",
+		reason, retained ? "enabled" : "failed");
+}
 
 int transfersInFlight()
 {
@@ -175,8 +216,7 @@ static ChartPack buildChartPack(const Ptr<ConstMesh> &mesh, int surface, int cha
 	// welded to identical tvertices, and only position-aware connectivity can
 	// pull them apart into their own atlas rects.
 	std::vector<int> parent(numC);
-	for (int i = 0; i < numC; i++)
-		parent[i] = i;
+	std::iota(parent.begin(), parent.end(), 0);
 	auto findRoot = [&parent](int i) {
 		while (parent[i] != i)
 		{
@@ -302,8 +342,7 @@ static ChartPack buildChartPack(const Ptr<ConstMesh> &mesh, int surface, int cha
 		return vec2(Math::max(s.x, eps), Math::max(s.y, eps));
 	};
 	std::vector<int> order(charts.size());
-	for (int i = 0; i < int(order.size()); i++)
-		order[i] = i;
+	std::iota(order.begin(), order.end(), 0);
 	std::sort(order.begin(), order.end(),
 		[&sizeOf](int a, int b) { return sizeOf(a).y > sizeOf(b).y; });
 
@@ -655,8 +694,7 @@ PendingCapturePtr requestSurfaceCapture(const Ptr<ObjectMeshStatic> &obj, const 
 	// sequential per-corner indices (vertex i == corner slot i)
 	Vector<int> fixedInd;
 	fixedInd.resize(numC);
-	for (int i = 0; i < numC; i++)
-		fixedInd[i] = i;
+	std::iota(fixedInd.begin(), fixedInd.end(), 0);
 	int flipped = 0;
 	for (int t = 0; t + 2 < fixedInd.size(); t += 3)
 	{
@@ -817,54 +855,19 @@ PendingCapturePtr requestSurfaceCapture(const Ptr<ObjectMeshStatic> &obj, const 
 		pending->keepE = rt;
 	}
 
-	// request the readbacks OUTSIDE the render: transfers requested here are
-	// delivered at the swap stage of a later manual render.
-	// IMPORTANT: the engine destroys the delivered image right after the
-	// callback returns (engine-managed Ptr becomes null) — clone it
-	g_transfers_in_flight.fetch_add(1, std::memory_order_acq_rel);
-	Render::transferTextureToImage(
-		MakeCallback([pending](ImagePtr img) {
-			pending->albedo = img ? Image::create(img) : ImagePtr();
-			// the readback landed: drop the render target now instead of holding
-			// it until the end of the bake. Keeping one 3-buffer set per surface
-			// alive (163 surfaces x 873x873 x RGBA8 ~ 1.5 GB of VRAM) starves the
-			// renderer, and captures then come back holding another surface's
-			// render — the atlas and its packed coords no longer match.
-			pending->keepA = TexturePtr();
+	// Drop each render target once its image has arrived. Keeping a full set per
+	// surface until the last capture would exhaust VRAM on large models.
+	const auto request = [&](TexturePtr PendingCapture::*source, ImagePtr PendingCapture::*destination) {
+		readback((*pending).*source, [pending, source, destination](ImagePtr image) {
+			(*pending).*destination = image;
+			(*pending).*source = TexturePtr();
 			pending->arrived.fetch_add(1, std::memory_order_release);
-			g_transfers_in_flight.fetch_sub(1, std::memory_order_acq_rel);
-		}),
-		pending->keepA);
-	g_transfers_in_flight.fetch_add(1, std::memory_order_acq_rel);
-	Render::transferTextureToImage(
-		MakeCallback([pending](ImagePtr img) {
-			pending->shading = img ? Image::create(img) : ImagePtr();
-			pending->keepS = TexturePtr();
-			pending->arrived.fetch_add(1, std::memory_order_release);
-			g_transfers_in_flight.fetch_sub(1, std::memory_order_acq_rel);
-		}),
-		pending->keepS);
-	g_transfers_in_flight.fetch_add(1, std::memory_order_acq_rel);
-	Render::transferTextureToImage(
-		MakeCallback([pending](ImagePtr img) {
-			pending->normal = img ? Image::create(img) : ImagePtr();
-			pending->keepN = TexturePtr();
-			pending->arrived.fetch_add(1, std::memory_order_release);
-			g_transfers_in_flight.fetch_sub(1, std::memory_order_acq_rel);
-		}),
-		pending->keepN);
-	if (captureEmission)
-	{
-		g_transfers_in_flight.fetch_add(1, std::memory_order_acq_rel);
-		Render::transferTextureToImage(
-			MakeCallback([pending](ImagePtr img) {
-				pending->emission = img ? Image::create(img) : ImagePtr();
-				pending->keepE = TexturePtr();
-				pending->arrived.fetch_add(1, std::memory_order_release);
-			g_transfers_in_flight.fetch_sub(1, std::memory_order_acq_rel);
-			}),
-			pending->keepE);
-	}
+		});
+	};
+	request(&PendingCapture::keepA, &PendingCapture::albedo);
+	request(&PendingCapture::keepS, &PendingCapture::shading);
+	request(&PendingCapture::keepN, &PendingCapture::normal);
+	if (captureEmission) request(&PendingCapture::keepE, &PendingCapture::emission);
 	return pending;
 }
 
@@ -908,6 +911,19 @@ void flushTransfers()
 	viewport->setEnvironmentTexture(Render::getBlackCubeTexture());
 	viewport->renderNodeTexture2D(camera, node, rt);
 	node.deleteLater();
+}
+
+void drainOnShutdown()
+{
+	if (!transfersInFlight()) return;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	do
+	{
+		flushTransfers();
+		if (!transfersInFlight()) return;
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	} while (std::chrono::steady_clock::now() < deadline);
+	if (transfersInFlight()) retainModuleForShutdown("GPU transfers still pending");
 }
 
 SurfaceCapture finishCapture(const PendingCapturePtr &pending)

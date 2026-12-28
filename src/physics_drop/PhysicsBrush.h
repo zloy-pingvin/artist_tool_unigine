@@ -79,6 +79,7 @@ public:
 	// What was still to come out does not.
 	void clearPending() { pending_ = 0; }
 	void setMode(Mode mode);
+	void adjustBrush(float step, bool height);
 
 	// The radius or the height was changed with the wheel.
 	std::function<void()> on_settings_changed;
@@ -87,6 +88,9 @@ protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
 	enum Action
 	{
 		ACTION_NONE = 0,
@@ -108,6 +112,7 @@ private:
 	void raise_pull_zone(const SurfaceHit &hit);
 	void update_carry(const Unigine::Math::Vec3 &p0, const Unigine::Math::Vec3 &p1, float ifps);
 	void spawn_some(int count, const SurfaceHit &hit);
+	void pour_for(float seconds, const SurfaceHit &hit);
 	void pour_pending();
 	void activate(const Unigine::Math::Vec3 &center, const Unigine::NodePtr &clicked = Unigine::NodePtr());
 	SurfaceHit pick(const Unigine::Math::Vec3 &p0, const Unigine::Math::Vec3 &p1) const;

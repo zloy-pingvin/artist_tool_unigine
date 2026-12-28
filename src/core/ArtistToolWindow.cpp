@@ -1,7 +1,15 @@
 #include "ArtistToolWindow.h"
+#include "ArtistStyle.h"
+#include "ClusterPaintPresets.h"
+#include "AssetBrowserJump.h"
+#include "AssetLocator.h"
+#include "AlbedoOptions.h"
+#include "ColorMeasurePage.h"
+#include "PbrValidatorPage.h"
 #include "BakerWindow.h"
 #include "Localization.h"
 #include "ClutterUnpackPage.h"
+#include "CollisionsPage.h"
 #include "CurveEditor.h"
 #include "MeasurePage.h"
 #include "ObjectPlacerPage.h"
@@ -105,8 +113,7 @@ public:
 	// else gray.
 	void addTab(QWidget *page, const QIcon &icon, const QString &text, bool colored = true)
 	{
-		// The frames of every tab a little darker than the page.
-		tintPageFrames(page);
+		ArtistStyle::applyToPage(page);
 		QToolButton *button = new QToolButton;
 		button->setText(text);
 		button->setIcon(icon);
@@ -118,7 +125,7 @@ public:
 		// Every tab a button of its own in a dull color of its own, the colors of the
 		// rainbow in order; the open one in a bright color of the same hue, a gray tab in
 		// a lighter gray.
-		const double rainbow[] = {0.0, 0.08, 0.125, 0.33, 0.535, 0.62, 0.78, 0.9};
+		const double rainbow[] = {0.0, 0.08, 0.125, 0.33, 0.44, 0.535, 0.62, 0.78, 0.9};
 		const double hue = rainbow[colored_tabs_ % int(std::size(rainbow))];
 		const double tint = colored ? 1.0 : 0.0;
 		if (colored)
@@ -137,7 +144,7 @@ public:
 		double open_value = 0.72;
 		if (hue > 0.1 && hue < 0.2)
 			open_value = 0.62;
-		else if (hue > 0.25 && hue < 0.42)
+		else if (hue > 0.25 && hue < 0.45)
 		{
 			open_saturation = 0.55;
 			open_value = 0.60;
@@ -229,7 +236,7 @@ private:
 	QVector<QString> open_colors_;
 };
 
-ArtistToolWindow::ArtistToolWindow(QWidget *parent)
+ArtistToolWindow::ArtistToolWindow(ClusterPaintPresets &presets, AssetLocator &locator, AssetBrowserJump &jump, QWidget *parent)
 	: QWidget(parent)
 {
 	// No QStringLiteral anywhere in the plugin: its strings point into the plugin
@@ -263,8 +270,33 @@ ArtistToolWindow::ArtistToolWindow(QWidget *parent)
 	tabs_->addTab(wire_builder_page_, QIcon(QString::fromUtf8(":/images/icon_line.png")),
 		uiText("Wires", "Провода"));
 
-	measure_page_ = new MeasurePage;
-	tabs_->addTab(measure_page_, makeRulerIcon(), uiText("Measure", "Измерения"));
+	// Measure: the sizes of things, the colors (the albedo pipette) and the PBR check of
+	// the albedo, as tabs of their own.
+	{
+		QTabWidget *measure_tabs = new QTabWidget;
+		measure_tabs->setDocumentMode(true);
+		measure_page_ = new MeasurePage;
+		measure_tabs->addTab(measure_page_, uiText("Object Measure", "Измерение объектов"));
+		albedo_options_ = std::make_shared<AlbedoOptions>();
+		color_measure_page_ = new ColorMeasurePage(albedo_options_);
+		measure_tabs->addTab(color_measure_page_, uiText("Color Measure", "Измерение цвета"));
+		pbr_validator_page_ = new PbrValidatorPage(albedo_options_);
+		measure_tabs->addTab(pbr_validator_page_, uiText("PBR Validator", "PBR валидатор"));
+		{
+			QSettings settings(QString::fromUtf8("zloy_pingvin"), QString::fromUtf8("artist_tool"));
+			measure_tabs->setCurrentIndex(qBound(0, settings.value("measure/sub_tab", 0).toInt(), measure_tabs->count() - 1));
+		}
+		connect(measure_tabs, &QTabWidget::currentChanged, this, [](int index) {
+			QSettings settings(QString::fromUtf8("zloy_pingvin"), QString::fromUtf8("artist_tool"));
+			settings.setValue("measure/sub_tab", index);
+		});
+		// A little room between the tabs of the window and these.
+		QWidget *measure_holder = new QWidget;
+		QVBoxLayout *measure_layout = new QVBoxLayout(measure_holder);
+		measure_layout->setContentsMargins(0, 6, 0, 0);
+		measure_layout->addWidget(measure_tabs);
+		tabs_->addTab(measure_holder, makeRulerIcon(), uiText("Measure", "Измерения"));
+	}
 
 	clutter_unpack_page_ = new ClutterUnpackPage;
 	tabs_->addTab(clutter_unpack_page_, QIcon(QString::fromUtf8(":/sandworm/images/icon_vegetation.png")),
@@ -279,7 +311,11 @@ ArtistToolWindow::ArtistToolWindow(QWidget *parent)
 	tabs_->addTab(physics_drop_page_, QIcon(QString::fromUtf8(":/images/tools/icon_play_physics.png")),
 		QString::fromUtf8("Physics Drop"));
 
-	tabs_->addTab(build_debug_page(), QIcon(QString::fromUtf8(":/images/icon_gear_small.png")), QString::fromUtf8("Debug"), false);
+	collisions_page_ = new CollisionsPage;
+	tabs_->addTab(collisions_page_, QIcon(QString::fromUtf8(":/images/tools/icon_snapping_by_boundbox.png")),
+		uiText("Collisions", "Коллизии"));
+
+	tabs_->addTab(build_debug_page(presets, locator, jump), QIcon(QString::fromUtf8(":/images/icon_gear_small.png")), QString::fromUtf8("Debug"), false);
 
 	layout->addWidget(build_about_label());
 	tabs_->restoreTab();
@@ -320,7 +356,7 @@ QWidget *ArtistToolWindow::build_about_label()
 
 // The Debug tab: switches of the tools that are rarely touched, and under them, in
 // the working build, the reference pages as tabs of their own.
-QWidget *ArtistToolWindow::build_debug_page()
+QWidget *ArtistToolWindow::build_debug_page(ClusterPaintPresets &presets, AssetLocator &locator, AssetBrowserJump &jump)
 {
 	QWidget *page = new QWidget;
 	QVBoxLayout *layout = new QVBoxLayout(page);
@@ -329,6 +365,32 @@ QWidget *ArtistToolWindow::build_debug_page()
 	QVBoxLayout *placer_layout = new QVBoxLayout(placer_group);
 	placer_layout->addWidget(object_placer_page_->createDebugControls());
 	layout->addWidget(placer_group);
+
+	auto *cluster_group = new QGroupBox(QString::fromUtf8("Cluster Paint"));
+	auto *cluster_layout = new QVBoxLayout(cluster_group);
+	cluster_presets_enabled_ = new QCheckBox(QString::fromUtf8("Enable Cluster Paint Presets"));
+	cluster_presets_enabled_->setChecked(presets.isEnabled());
+	connect(cluster_presets_enabled_, &QCheckBox::toggled, &presets, &ClusterPaintPresets::setEnabled);
+	cluster_layout->addWidget(cluster_presets_enabled_);
+	cluster_reset_on_close_ = new QCheckBox(uiText("Reset to All Off on Close", "Сбрасывать на «Все выключены» при закрытии"));
+	cluster_reset_on_close_->setChecked(presets.resetOnClose());
+	cluster_reset_on_close_->setEnabled(presets.isEnabled());
+	connect(cluster_presets_enabled_, &QCheckBox::toggled, cluster_reset_on_close_, &QWidget::setEnabled);
+	connect(cluster_reset_on_close_, &QCheckBox::toggled, &presets, &ClusterPaintPresets::setResetOnClose);
+	cluster_layout->addWidget(cluster_reset_on_close_);
+	layout->addWidget(cluster_group);
+
+	auto *navigation = new QGroupBox(uiText("Asset Browser", "Браузер ассетов"));
+	auto *navigation_layout = new QVBoxLayout(navigation);
+	show_node_asset_ = new QCheckBox(uiText("Show Node Asset (Hotkey and Context Menu)", "Переход к ассету ноды по хоткею и из контекстного меню"));
+	show_node_asset_->setChecked(locator.isEnabled());
+	connect(show_node_asset_, &QCheckBox::toggled, &locator, &AssetLocator::setEnabled);
+	navigation_layout->addWidget(show_node_asset_);
+	select_dialog_folder_ = new QCheckBox(uiText("Go to Asset Browser Folder in Select and Save Dialogs", "Переход в папку Asset Browser при выборе и сохранении ассета"));
+	select_dialog_folder_->setChecked(jump.isEnabled());
+	connect(select_dialog_folder_, &QCheckBox::toggled, &jump, &AssetBrowserJump::setEnabled);
+	navigation_layout->addWidget(select_dialog_folder_);
+	layout->addWidget(navigation);
 
 	// The curve of the Path Placer and the Road: the smooth spline, or the old one to
 	// compare with.
@@ -404,10 +466,17 @@ void ArtistToolWindow::reset_all_settings()
 	road_builder_page_->resetSettings();
 	wire_builder_page_->resetSettings();
 	measure_page_->resetSettings();
+	color_measure_page_->resetSettings();
+	albedo_options_->reset();
 	old_curve_->setChecked(false);
+	cluster_presets_enabled_->setChecked(true);
+	cluster_reset_on_close_->setChecked(true);
+	show_node_asset_->setChecked(true);
+	select_dialog_folder_->setChecked(true);
 	clutter_unpack_page_->resetSettings();
 	baker_page_->resetSettings();
 	physics_drop_page_->resetSettings();
+	collisions_page_->resetSettings();
 }
 
 void ArtistToolWindow::hideEvent(QHideEvent *event)
@@ -421,6 +490,8 @@ void ArtistToolWindow::hideEvent(QHideEvent *event)
 		if (!isVisible() && !::UnigineEditor::WindowManager::isVisible(this))
 		{
 			object_placer_page_->resetFilter();
+			// The highlight is not left on with nothing to turn it off.
+			pbr_validator_page_->windowClosed();
 			// Its menu is off for the time of a session: the window could not be opened again to end it.
 			physics_drop_page_->finishRunning();
 		}
@@ -437,6 +508,8 @@ void ArtistToolWindow::shutdown()
 	wire_builder_page_->stop();
 	measure_page_->stop();
 	baker_page_->stop();
+	color_measure_page_->stop();
+	pbr_validator_page_->stop();
 #ifdef ARTIST_TOOL_DEV_PAGES
 	ui_gallery_page_->stop();
 #endif

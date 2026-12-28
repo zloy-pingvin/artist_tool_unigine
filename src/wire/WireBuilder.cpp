@@ -1,4 +1,5 @@
 #include "WireBuilder.h"
+#include "CurveParent.h"
 #include "UiHelpers.h"
 #include "CurveEditor.h"
 #include "Localization.h"
@@ -43,6 +44,7 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <numeric>
 #include <cmath>
 #include <limits>
 
@@ -98,7 +100,7 @@ GeneratedData line_generated_data()
 	return GeneratedData{FILES_DATA, FILE_GUIDS_DATA, BASE_NAME_DATA, FOLDER_DATA, OWNER_DATA};
 }
 
-// "1" on a piece hidden while it is out of date.
+// Older builds may have saved a layer with a temporary preview flag.
 const char HIDDEN_DATA[] = "artist_tool_hidden";
 // The surface of the strips and the tubes, and of their LOD.
 const char WIRE_SURFACE_NAME[] = "wire";
@@ -135,8 +137,6 @@ const char INSULATOR_SPARE_DATA[] = "artist_tool_wire_insulator_spare";
 // The roles of the assets of the poles in the settings.
 const int POLE_ROLES = 5;
 const char *const POLE_ROLE_KEYS[POLE_ROLES] = {"pattern", "start", "end", "corner", "insulator"};
-// The most poles a line drawn as a curve may have.
-const int MAX_POLES = 5000;
 // How far above and below the curve the ground under a pole is searched for.
 const double GROUND_UP = 5.0;
 // When that finds nothing (it started inside the ground, under a hill), the ray is cast
@@ -342,7 +342,12 @@ WireSettings limited(WireSettings settings)
 	if (int(settings.pole_up) / 2 == int(settings.pole_forward) / 2)
 		settings.pole_up = AxisDirection((int(settings.pole_forward) / 2 * 2 + 2) % 6);
 	for (WirePolePart &part : settings.pole_parts)
+	{
 		part.role = WirePoleRole(qBound(int(WIRE_POLE_PATTERN), int(part.role), int(WIRE_POLE_INSULATOR)));
+		part.end_offset = qBound(0.0f, part.end_offset, 1000.0f);
+	}
+	settings.end_orientation = WireEndOrientation(qBound(int(WIRE_END_FREE), int(settings.end_orientation), int(WIRE_END_FLIPPED)));
+	settings.ribbon_bend = qBound(-100.0f, settings.ribbon_bend, 100.0f);
 	settings.sag_mode = WireSagMode(qBound(int(WIRE_SAG_UNITS), int(settings.sag_mode), int(WIRE_SAG_TENSION)));
 	settings.sag = qMax(settings.sag, 0.0f);
 	settings.sag_random = qBound(0.0f, settings.sag_random, 1000.0f);
@@ -385,6 +390,8 @@ QJsonObject to_json(const WireSettings &s)
 		item.insert("kind", part.source_kind);
 		item.insert("name", part.source_name);
 		item.insert("role", QString::fromUtf8(POLE_ROLE_KEYS[part.role]));
+		if (part.end_offset != 0.0f)
+			item.insert("end_offset", double(part.end_offset));
 		parts.append(item);
 	}
 	json.insert("pole_parts", parts);
@@ -410,6 +417,12 @@ QJsonObject to_json(const WireSettings &s)
 	json.insert("random_rotation", s.random_rotation);
 	json.insert("twist_mode", int(s.twist_mode));
 	json.insert("twist", double(s.twist));
+	if (s.end_orientation != WIRE_END_FREE)
+		json.insert("end_orientation", int(s.end_orientation));
+	if (s.ribbon_center_edge)
+		json.insert("ribbon_center_edge", true);
+	if (s.ribbon_bend != WireSettings().ribbon_bend)
+		json.insert("ribbon_bend", double(s.ribbon_bend));
 	json.insert("uv_length", double(s.uv_length));
 	json.insert("uv_width", double(s.uv_width));
 	json.insert("uv_rotation", double(s.uv_rotation));
@@ -422,6 +435,8 @@ QJsonObject to_json(const WireSettings &s)
 	json.insert("mesh_scale", double(s.mesh_scale));
 	json.insert("mesh_angle", double(s.mesh_angle));
 	json.insert("twist_step", double(s.twist_step));
+	if (s.random_twist)
+		json.insert("random_twist", true);
 	json.insert("end_offset", double(s.end_offset));
 	json.insert("piece_size", double(s.piece_size));
 	json.insert("visible_distance", double(s.visible_distance));
@@ -446,6 +461,7 @@ WireSettings from_json(const QJsonObject &json)
 		const QJsonObject item = value.toObject();
 		WirePolePart part;
 		part.source = item.value("source").toString();
+		part.end_offset = float(item.value("end_offset").toDouble());
 		part.source_kind = item.value("kind").toInt();
 		part.source_name = item.value("name").toString();
 		const QString role = item.value("role").toString();
@@ -481,6 +497,9 @@ WireSettings from_json(const QJsonObject &json)
 	s.random_rotation = json.value("random_rotation").toBool(d.random_rotation);
 	s.twist_mode = WireTwistMode(json.value("twist_mode").toInt(d.twist_mode));
 	s.twist = float(json.value("twist").toDouble(d.twist));
+	s.end_orientation = WireEndOrientation(json.value("end_orientation").toInt(d.end_orientation));
+	s.ribbon_center_edge = json.value("ribbon_center_edge").toBool(d.ribbon_center_edge);
+	s.ribbon_bend = float(json.value("ribbon_bend").toDouble(d.ribbon_bend));
 	s.uv_length = float(json.value("uv_length").toDouble(d.uv_length));
 	s.uv_width = float(json.value("uv_width").toDouble(d.uv_width));
 	s.uv_rotation = float(json.value("uv_rotation").toDouble(d.uv_rotation));
@@ -493,6 +512,7 @@ WireSettings from_json(const QJsonObject &json)
 	s.mesh_scale = float(json.value("mesh_scale").toDouble(d.mesh_scale));
 	s.mesh_angle = float(json.value("mesh_angle").toDouble(d.mesh_angle));
 	s.twist_step = float(json.value("twist_step").toDouble(d.twist_step));
+	s.random_twist = json.value("random_twist").toBool(d.random_twist);
 	s.end_offset = float(json.value("end_offset").toDouble(d.end_offset));
 	s.piece_size = float(json.value("piece_size").toDouble(d.piece_size));
 	s.visible_distance = float(json.value("visible_distance").toDouble(d.visible_distance));
@@ -513,9 +533,12 @@ int WireBuilder::randomSeed()
 	return int(QRandomGenerator::global()->bounded(std::numeric_limits<int>::max()));
 }
 
+const CurveParent WireBuilder::curveParent{"artist_tool_wire_parent",find_line_root};
+
 WireBuilder::WireBuilder(QObject *parent)
 	: QObject(parent)
 {
+	editor_.setDefaultCorner(true);
 	editor_.on_changed = [this]() { notify_changed(); };
 	editor_.on_message = [this](int level, const QString &text) { report(level, text); };
 	// A point put into a span by Subdivide keeps its sag.
@@ -541,6 +564,7 @@ void WireBuilder::shutdown()
 	// a step of the undo history, and the plugin resets the history right after it has
 	// shut down - a step pushed while it shuts down crashes the editor.
 	discard_if_empty_ = false;
+	if (editor_.cancelDrag() && isCurveLine()) sync_poles();
 	setActive(false);
 }
 
@@ -556,8 +580,10 @@ void WireBuilder::setActive(bool active)
 		// The wires are drawn with the Visualizer too, once per frame.
 		requestVisualizer();
 		Engine::get()->getEventEndWorldUpdate().connect(connections_, this, &WireBuilder::update);
-		// Hidden pieces are saved shown; they are hidden again on the next frame. Spare nodes
-		// are not saved, of whichever line of the world.
+		// Change masks only in update and swap, never during rendering itself.
+		Engine::get()->getEventEndUpdate().connect(connections_, this, &WireBuilder::update_hidden_pieces);
+		Engine::get()->getEventBeginWorldSwap().connect(connections_, [this]() { hidden_pieces_.restore(); });
+		// Spare nodes are not saved, of whichever line of the world.
 		World::getEventPreWorldSave().connect(connections_, [this](const char *) {
 			show_hidden_pieces();
 			for (const WireLineInfo &line : findLines())
@@ -753,6 +779,7 @@ void WireBuilder::set_line(const NodePtr &root)
 	show_hidden_pieces();
 	root_ = root;
 	line_open_ = true;
+	show_hidden_pieces();
 	load_settings();
 	refresh_other_lines();
 	// A line that connects poles of the world has no curve.
@@ -814,7 +841,7 @@ void WireBuilder::create_root(const WireSettings &start_settings, bool curve)
 	NodeDummyPtr mesh = NodeDummy::create();
 	mesh->setName(MESH_NODE_NAME);
 	mesh->setWorldParent(root);
-	if (const NodePtr parent = getParentNode())
+	if (const NodePtr parent = curveParent.node())
 		root->setWorldParent(parent);
 	root->setShowInEditorEnabledRecursive(true);
 	root->setSaveToWorldEnabledRecursive(true);
@@ -822,6 +849,7 @@ void WireBuilder::create_root(const WireSettings &start_settings, bool curve)
 	root_ = root;
 	line_open_ = true;
 	settings_ = limited(start_settings);
+	settings_.end_orientation = WIRE_END_FREE;
 	// Every new line its own random sags and turns.
 	settings_.seed = randomSeed();
 	settings_changed();
@@ -877,25 +905,6 @@ void WireBuilder::setAddingPoints(bool adding)
 	notify_changed();
 }
 
-bool WireBuilder::setParentNode(const NodePtr &node)
-{
-	if (node && find_line_root(node))
-	{
-		report(MSG_WARNING, uiText("A part of a line can not be the parent of lines: select another node.",
-			"Часть линии не может быть родителем линий: выделите другую ноду."));
-		return false;
-	}
-	parent_ = node;
-	report(MSG_INFO, QString());
-	notify_changed();
-	return true;
-}
-
-NodePtr WireBuilder::getParentNode() const
-{
-	return isNodeAlive(parent_) ? parent_ : NodePtr();
-}
-
 bool WireBuilder::cloneLine()
 {
 	if (!hasLine())
@@ -941,7 +950,7 @@ bool WireBuilder::cloneLine()
 	mesh->setName(MESH_NODE_NAME);
 	mesh->setWorldParent(root);
 	// Into the parent of the new lines, or next to the line.
-	if (const NodePtr parent = getParentNode() ? getParentNode() : source->getParent())
+	if (const NodePtr parent = curveParent.node(source->getParent()))
 		root->setWorldParent(parent);
 	root->setShowInEditorEnabledRecursive(true);
 	root->setSaveToWorldEnabledRecursive(true);
@@ -987,7 +996,7 @@ bool WireBuilder::removeLineCurve()
 		group->setShowInEditorEnabled(true);
 		group->setSaveToWorldEnabled(true);
 		Undo::apply(new CreateNodesAction(group));
-		Undo::apply(new ReparentNodesAction(kept, group));
+		Undo::apply(moveCurveOutput(kept, group));
 	}
 	Undo::apply(new RemoveNodesAction(root));
 	Undo::commit();
@@ -1599,8 +1608,16 @@ QVector<WireBuilder::Pole> WireBuilder::compute_poles() const
 		{
 			const NodePtr pole = holder->getChild(i);
 			const QVector<AttachPoint> points = attach_points(pole);
-			result.append(Pole{pole, pole->getID(), points.isEmpty() ? pole_pivot(pole) : pole->getWorldPosition(), points,
-				i < pole_spans_.size() ? pole_spans_[i] : -1});
+			Pole placed{pole, pole->getID(), points.isEmpty() ? pole_pivot(pole) : pole->getWorldPosition(), points};
+			const int slot_index = pole_slots_by_id_.value(placed.id, -1);
+			if (slot_index >= 0 && slot_index < slots_.size())
+			{
+				const PoleSlot &slot = slots_[slot_index];
+				placed.span = slot.span;
+				if (slot.part >= 0 && slot.part < settings_.pole_parts.size())
+					placed.end_offset = settings_.pole_parts[slot.part].end_offset;
+			}
+			result.append(placed);
 		}
 		return result;
 	}
@@ -1613,87 +1630,6 @@ QVector<WireBuilder::Pole> WireBuilder::compute_poles() const
 			result.append(Pole{pole, id, pole->getWorldPosition(), attach_points(pole)});
 	}
 	return result;
-}
-
-QVector<WireBuilder::PoleSlot> WireBuilder::pole_slots() const
-{
-	QVector<PoleSlot> places;
-	const CurvePoints points = editor_.getPoints();
-	const int count = points.count();
-	if (count == 0)
-		return places;
-
-	// A pole at every point; with a spacing, also between the points, as many as fit the
-	// span best, evenly along it.
-	QVector<bool> corners;
-	for (int i = 0; i < count && places.size() < MAX_POLES; ++i)
-	{
-		places.append(PoleSlot{points.positions[i], points.direction(i), -1, i, i});
-		corners.append(points.corners[i]);
-		if (!settings_.pole_every || i >= points.spans())
-			continue;
-
-		const int samples = 64;
-		QVector<Math::Vec3> along;
-		QVector<double> lengths;
-		for (int k = 0; k <= samples; ++k)
-		{
-			along.append(points.spanPoint(i, double(k) / double(samples)));
-			lengths.append(k == 0 ? 0.0 : lengths.last() + double(Math::length(along[k] - along[k - 1])));
-		}
-		const int parts = qMax(1, int(std::lround(lengths.last() / double(settings_.pole_spacing))));
-		for (int j = 1; j < parts && places.size() < MAX_POLES; ++j)
-		{
-			const double target = lengths.last() * double(j) / double(parts);
-			int k = int(std::upper_bound(lengths.begin(), lengths.end(), target) - lengths.begin()) - 1;
-			k = qBound(0, k, samples - 1);
-			const double piece = lengths[k + 1] - lengths[k];
-			const double t = piece > 1e-12 ? (target - lengths[k]) / piece : 0.0;
-			places.append(PoleSlot{along[k] + (along[k + 1] - along[k]) * Math::Scalar(t), unitOrZero(along[k + 1] - along[k]), -1, -1, i});
-			corners.append(false);
-		}
-	}
-
-	// The asset of every pole: the start one first, the end one last (an open line), the
-	// corner one at the corner points, the pattern ones in turn everywhere else. A role
-	// with no asset of its own takes the pattern.
-	const QVector<WirePolePart> &parts = settings_.pole_parts;
-	if (parts.isEmpty())
-		return places;
-	QVector<int> by_role[POLE_ROLES];
-	for (int k = 0; k < parts.size(); ++k)
-		by_role[parts[k].role].append(k);
-	if (by_role[WIRE_POLE_PATTERN].isEmpty())
-	{
-		for (int k = 0; k < parts.size() && by_role[WIRE_POLE_PATTERN].isEmpty(); ++k)
-		{
-			if (parts[k].role != WIRE_POLE_INSULATOR)
-				by_role[WIRE_POLE_PATTERN].append(k);
-		}
-	}
-	// Only insulators: they stand at the points of the curve, in turn.
-	if (by_role[WIRE_POLE_PATTERN].isEmpty())
-		by_role[WIRE_POLE_PATTERN] = by_role[WIRE_POLE_INSULATOR];
-	int next_pattern = 0;
-	for (int s = 0; s < places.size(); ++s)
-	{
-		WirePoleRole role = WIRE_POLE_PATTERN;
-		if (!points.closed && s == 0 && !by_role[WIRE_POLE_START].isEmpty())
-			role = WIRE_POLE_START;
-		else if (!points.closed && s == places.size() - 1 && !by_role[WIRE_POLE_END].isEmpty())
-			role = WIRE_POLE_END;
-		else if (corners[s] && !by_role[WIRE_POLE_CORNER].isEmpty())
-			role = WIRE_POLE_CORNER;
-		if (role == WIRE_POLE_PATTERN)
-			places[s].part = by_role[role][next_pattern++ % by_role[role].size()];
-		else
-			places[s].part = by_role[role].first();
-		// The poles stand on the ground under the curve; insulators that stand instead of
-		// poles (on a wall), at the points themselves.
-		if (settings_.pole_on_ground && has_pole_assets())
-			places[s].position = on_ground(places[s].position);
-	}
-	return places;
 }
 
 Math::Vec3 WireBuilder::on_ground(const Math::Vec3 &position) const
@@ -1889,9 +1825,17 @@ QByteArray WireBuilder::pole_snapshot() const
 void WireBuilder::sync_poles()
 {
 	const NodePtr holder = poles_node();
-	if (!holder)
+	if (!holder || damaged_settings_) return;
+	QVector<PoleSlot> next;
+	pole_overflow_ = !layout_poles(editor_.getPoints(), next);
+	if (pole_overflow_)
+	{
+		poles_state_ = pole_snapshot();
 		return;
-	slots_ = pole_slots();
+	}
+	slots_ = std::move(next);
+	if (settings_.pole_on_ground && has_pole_assets())
+		for (auto &slot : slots_) slot.position = on_ground(slot.position);
 
 	const NodePtr path = editor_.getPathNode();
 	// The axes of the assets of the poles to those of a point of the curve: forward to its
@@ -1944,7 +1888,7 @@ void WireBuilder::sync_poles()
 	insulator_signature_ = insulator_signature;
 
 	QVector<NodePtr> ordered;
-	pole_spans_.clear();
+	pole_slots_by_id_.clear();
 	bool missing = false;
 	// The poles in the same span so far: with the point of the span, a number of the pole
 	// that stays when poles are added or removed elsewhere on the line.
@@ -1979,7 +1923,7 @@ void WireBuilder::sync_poles()
 		if (!pole->getParent() || pole->getParent()->getID() != holder->getID())
 			pole->setWorldParent(holder);
 		ordered.append(pole);
-		pole_spans_.append(slot.span);
+		pole_slots_by_id_.insert(pole->getID(), s);
 
 		// Turned so that its forward axis goes along the line and its up axis up. The pole
 		// at a point takes the turn the point is given with the manipulator on top of
@@ -2062,16 +2006,28 @@ void WireBuilder::sync_poles()
 	poles_cached_ = false;
 }
 
-QVector<WireBuilder::WireEnds> WireBuilder::wire_ends() const
+QVector<WireBuilder::WireEnds> WireBuilder::wire_ends(QString &error) const
 {
 	QVector<WireEnds> ends;
 	if (!hasLine())
 		return ends;
+	if (damaged_settings_)
+	{
+		error = uiText("Damaged wire settings. Restore or reset the line settings before generating.",
+			"Настройки линии повреждены. Восстановите или сбросьте настройки перед генерацией.");
+		return {};
+	}
+	if (isCurveLine() && pole_overflow_)
+	{
+		error = uiText("More than %1 poles. Increase the spacing or split the line.",
+			"Больше %1 столбов. Увеличьте шаг или разделите линию.").arg(MAX_POLES);
+		return {};
+	}
 
 	const QVector<Pole> poles = this->poles();
 	const int count = int(poles.size());
 	const int spans = settings_.closed && count > 2 ? count : count - 1;
-	for (int i = 0; i < spans && ends.size() < MAX_WIRES; ++i)
+	for (int i = 0; i < spans; ++i)
 	{
 		const int j = (i + 1) % count;
 		const QVector<AttachPoint> &a = poles[i].points;
@@ -2094,13 +2050,43 @@ QVector<WireBuilder::WireEnds> WireBuilder::wire_ends() const
 				ends.append(WireEnds{ids_a, ids_b, p.number, p.position, pivot_b});
 		} else
 		{
+			// attach_points() returns sorted, unique numbers.
+			auto q = b.cbegin();
 			for (const AttachPoint &p : a)
 			{
-				for (const AttachPoint &q : b)
-				{
-					if (q.number == p.number)
-						ends.append(WireEnds{ids_a, ids_b, p.number, p.position, q.position});
-				}
+				while (q != b.cend() && q->number < p.number) ++q;
+				if (q == b.cend()) break;
+				if (q->number == p.number)
+					ends.append(WireEnds{ids_a, ids_b, p.number, p.position, q->position});
+			}
+		}
+		if (ends.size() > MAX_WIRES)
+		{
+			error = uiText("More than %1 wires. Reduce the number of spans or attachment points.",
+				"Больше %1 проводов. Уменьшите число пролётов или креплений.").arg(MAX_WIRES);
+			return {};
+		}
+
+		const double offset_from = double(settings_.end_offset) + poles[i].end_offset;
+		const double offset_to = double(settings_.end_offset) + poles[j].end_offset;
+		if (offset_from > 0.0 || offset_to > 0.0)
+		{
+			const Math::vec3 forward = axis_vector(settings_.pole_forward);
+			const auto pole_axis = [&](const Pole &pole) {
+				return pole.node ? Math::Vec3(pole.node->getWorldRotation() * forward) : Math::Vec3_zero;
+			};
+			const Math::Vec3 axis_from = pole_axis(poles[i]);
+			const Math::Vec3 axis_to = pole_axis(poles[j]);
+			for (int k = first_end; k < ends.size(); ++k)
+			{
+				WireEnds &end = ends[k];
+				const Math::Vec3 chord = end.to - end.from;
+				const double length = double(Math::length(chord));
+				if (length <= 1e-9)
+					continue;
+				const Math::Vec3 along = chord / Math::Scalar(length);
+				end.offset_from = (poles[i].node ? axis_from : along) * Math::Scalar(qMin(offset_from, length * 0.45));
+				end.offset_to = (poles[j].node ? axis_to : along) * Math::Scalar(-qMin(offset_to, length * 0.45));
 			}
 		}
 
@@ -2262,8 +2248,8 @@ void WireBuilder::load_settings()
 	saved_poles_ = dataString(root_, POLES_DATA).toUtf8();
 	++settings_revision_;
 	const QJsonObject json = QJsonDocument::fromJson(saved_settings_).object();
-	if (!json.isEmpty())
-		settings_ = from_json(json);
+	damaged_settings_ = json.isEmpty();
+	settings_ = from_json(json);
 	settings_changed();
 	// Another line, or an undo: the ground may be another one.
 	ground_heights_.clear();
@@ -2281,27 +2267,9 @@ void WireBuilder::save_settings(bool undoable, bool merge)
 	if (!root_ || root_.isDeleted())
 		return;
 
+	damaged_settings_ = false;
 	const QJsonObject json = to_json(settings_);
-	// Changes of the same settings made one right after another (a value dragged in a
-	// field) are one step of the undo history, of other ones not.
-	const QJsonObject previous = QJsonDocument::fromJson(saved_settings_).object();
-	QStringList changed;
-	for (auto it = json.constBegin(); it != json.constEnd(); ++it)
-	{
-		if (previous.value(it.key()) != it.value())
-			changed.append(it.key());
-	}
-	changed.sort();
-
-	saved_settings_ = QJsonDocument(json).toJson(QJsonDocument::Compact);
-	if (undoable)
-	{
-		SetNodeDataAction *action = new SetNodeDataAction;
-		action->setMergeKey(changed.join(QLatin1Char(',')));
-		action->set(root_, SETTINGS_DATA, saved_settings_);
-		SetNodeDataAction::push(action, merge);
-	} else
-		root_->setData(SETTINGS_DATA, saved_settings_.constData());
+	SetNodeDataAction::saveSettings(root_, SETTINGS_DATA, json, saved_settings_, undoable, merge);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2347,18 +2315,26 @@ QByteArray WireBuilder::snapshot(const QVector<WireEnds> &ends, bool with_places
 		putBytes(state, end.sag_random);
 		putBytes(state, end.thickness_scale);
 		putBytes(state, end.twist_add);
+		// Older generated meshes could skip the point's twist when Random was on.
+		if (settings_.random_twist && end.twist_add != 0.0)
+			state.append("point_twist");
+		if (with_places && end.hasOffsets())
+		{
+			putBytes(state, end.offset_from);
+			putBytes(state, end.offset_to);
+		}
 	}
 	return state;
 }
 
-void WireBuilder::rebuild(const QVector<WireEnds> &ends)
+void WireBuilder::rebuild(const QVector<WireEnds> &ends, const QString &error)
 {
 	wires_.clear();
 	wire_poles_.clear();
 	wire_anchors_.clear();
 	cuts_.clear();
 	triangles_ = 0;
-	rebuild_error_.clear();
+	rebuild_error_ = error;
 	const bool mesh = settings_.shape == WIRE_SHAPE_MESH;
 	// Before the state is taken: it has the mesh in it.
 	if (mesh)
@@ -2369,14 +2345,21 @@ void WireBuilder::rebuild(const QVector<WireEnds> &ends)
 	end_values_.reserve(ends.size() * 6);
 	for (const WireEnds &end : ends)
 	{
-		for (const Math::Vec3 &place : {end.from, end.to})
-		{
+		const auto append_place = [this](const Math::Vec3 &place) {
 			end_values_.append(double(place.x));
 			end_values_.append(double(place.y));
 			end_values_.append(double(place.z));
+		};
+		append_place(end.from);
+		append_place(end.to);
+		if (end.hasOffsets())
+		{
+			append_place(end.offset_from);
+			append_place(end.offset_to);
 		}
 	}
 	preview_dirty_ = true;
+	if (!error.isEmpty()) return;
 
 	double copy_length = 0.0;
 	if (mesh)
@@ -2396,6 +2379,7 @@ void WireBuilder::rebuild(const QVector<WireEnds> &ends)
 	}
 
 	const WireLook look = this->look();
+	const int min_segments = look.hasRibbonBend() ? qMax(2, settings_.min_segments) : settings_.min_segments;
 	qint64 triangles = 0;
 	for (const WireEnds &end : ends)
 	{
@@ -2418,21 +2402,9 @@ void WireBuilder::rebuild(const QVector<WireEnds> &ends)
 		const double random_percent = end.sag_random >= 0.0 ? end.sag_random : double(settings_.sag_random);
 		sag *= end.sag_scale * (1.0 + random_percent * 0.01 * double(random_sag));
 
-		// End Offset: the wire hangs between points moved from the attach points toward each
-		// other, never so far that less than a tenth of it is left; it sags as the whole span
-		// does, so the offset does not pull it tighter.
-		Math::Vec3 from = end.from;
-		Math::Vec3 to = end.to;
-		const double shift = qMin(double(settings_.end_offset), chord * 0.45);
-		if (shift > 1e-9)
-		{
-			const Math::Vec3 step = (end.to - end.from) * Math::Scalar(shift / chord);
-			from = from + step;
-			to = to - step;
-		}
-
+		// Sag still uses the distance between the original anchors.
 		WireSpan span;
-		hangWire(from, to, sag, double(settings_.segment_angle), settings_.min_segments,
+		hangWire(end.from + end.offset_from, end.to + end.offset_to, sag, double(settings_.segment_angle), min_segments,
 			double(settings_.max_segment_length), span);
 		if (span.isEmpty())
 			continue;
@@ -2443,10 +2415,18 @@ void WireBuilder::rebuild(const QVector<WireEnds> &ends)
 		const double rotation = double(settings_.rotation) + (settings_.random_rotation ? double(random_turn) * 360.0 : 0.0);
 		span.twist_start = rotation * Math::Consts::DEG2RAD_D;
 		// The twist of the line and that the point adds for its span, by the same mode.
-		const double twist = double(settings_.twist) + end.twist_add;
-		const double turns = settings_.twist_mode == WIRE_TWIST_PER_SPAN && span.length > 1e-9 ? twist / span.length : twist;
-		span.thickness_scale = float(end.thickness_scale);
-		span.twist_rate = turns * 2.0 * Math::Consts::PI_D;
+		const bool apply_twist = end.twist_add != 0.0 || !settings_.random_twist
+			|| random_of(pole_a, pole_b, quint64(settings_.seed), 4) < 0.5f;
+		const double twist = apply_twist ? double(settings_.twist) + end.twist_add : 0.0;
+		double turns_per_unit = settings_.twist_mode == WIRE_TWIST_PER_SPAN ? twist / span.length : twist;
+		if (settings_.end_orientation != WIRE_END_FREE && twist != 0.0)
+		{
+			const double turns = settings_.twist_mode == WIRE_TWIST_PER_SPAN ? twist : twist * span.length;
+			const double aligned = settings_.end_orientation == WIRE_END_SAME ? std::round(turns)
+				: std::copysign(std::floor(std::abs(turns)) + 0.5, turns);
+			turns_per_unit = aligned / span.length;
+		}
+		span.twist_rate = turns_per_unit * 2.0 * Math::Consts::PI_D;
 		// A strip or a tube turns at its joints only: they are made as dense as the twist
 		// needs. A mesh is cut by Mesh Angle instead.
 		if (!mesh)
@@ -2467,7 +2447,7 @@ void WireBuilder::rebuild(const QVector<WireEnds> &ends)
 		{
 			triangles += wireTriangles(span, look);
 			if (settings_.lod)
-				triangles += wireTriangles(simplifyWire(span, settings_.lod_factor), look);
+				triangles += wireTriangles(simplifyWire(span, settings_.lod_factor, look.hasRibbonBend()), look);
 		}
 		wires_.append(span);
 		wire_poles_.append(qMakePair(end.pole_a, end.pole_b));
@@ -2732,10 +2712,27 @@ WireLook WireBuilder::look() const
 	look.shape = settings_.shape;
 	look.thickness = settings_.thickness;
 	look.sides = settings_.sides;
+	look.ribbon_center_edge = settings_.ribbon_center_edge;
+	look.ribbon_bend = settings_.ribbon_bend;
 	look.uv_length = settings_.uv_length;
 	look.uv_width = settings_.uv_width;
 	look.uv_rotation = settings_.uv_rotation;
 	return look;
+}
+
+Math::Vec3 WireBuilder::wire_mesh_pivot(const QVector<int> &wires) const
+{
+	Math::Vec3 minimum = wires_[wires.first()].samples.first();
+	Math::Vec3 maximum = minimum;
+	for (int w : wires)
+	{
+		for (const Math::Vec3 &sample : wires_[w].samples)
+		{
+			minimum = Math::min(minimum, sample);
+			maximum = Math::max(maximum, sample);
+		}
+	}
+	return (minimum + maximum) * Math::Scalar(0.5);
 }
 
 void WireBuilder::add_wires(const QVector<int> &wires, const Math::Vec3 &pivot, const MeshPtr &mesh) const
@@ -2755,7 +2752,7 @@ void WireBuilder::add_wires(const QVector<int> &wires, const Math::Vec3 &pivot, 
 			if (lod_surface < 0)
 				lod_surface = mesh->addSurface(WIRE_LOD_SURFACE_NAME);
 			for (int w : wires)
-				addWireGeometry(simplifyWire(wires_[w], settings_.lod_factor), look, pivot, mesh, lod_surface);
+				addWireGeometry(simplifyWire(wires_[w], settings_.lod_factor, look.hasRibbonBend()), look, pivot, mesh, lod_surface);
 		}
 		return;
 	}
@@ -3009,12 +3006,7 @@ QString WireBuilder::getMeshError() const
 
 QString WireBuilder::defaultFolder()
 {
-	// The folder of the world, as a path in the data of the project.
-	QString world = QDir::fromNativeSeparators(QString::fromUtf8(FileSystem::getVirtualPath(World::getPath()).get()));
-	QString folder = QFileInfo(world).path();
-	if (world.isEmpty() || folder == QLatin1String(".") || QDir::isAbsolutePath(folder))
-		folder.clear();
-	return folder.isEmpty() ? QString::fromUtf8(DEFAULT_FOLDER_NAME) : folder + QLatin1Char('/') + QString::fromUtf8(DEFAULT_FOLDER_NAME);
+	return defaultGeneratedFolder(DEFAULT_FOLDER_NAME);
 }
 
 QString WireBuilder::getFolder() const
@@ -3029,30 +3021,20 @@ bool WireBuilder::hasGeneratedFiles() const
 
 bool WireBuilder::showGeneratedFiles() const
 {
-	if (!hasLine())
-		return false;
-	for (const QString &file : dataString(root_, FILES_DATA).split(QLatin1Char('\n'), Qt::SkipEmptyParts))
-	{
-		if (showAssetInBrowser(AssetManager::getAssetGUIDFromPath(file.toUtf8().constData())))
-			return true;
-	}
-	return false;
+	return hasLine() && showGeneratedAsset(root_, FILES_DATA);
 }
 
 bool WireBuilder::setFolderFromDisk(const QString &absolute_path)
 {
-	const QString data = QDir::cleanPath(dataPath());
-	const QString folder = QDir::cleanPath(QDir::fromNativeSeparators(absolute_path));
-	if (!folder.startsWith(data + QLatin1Char('/'), Qt::CaseInsensitive) && folder.compare(data, Qt::CaseInsensitive) != 0)
+	const auto folder = generatedFolderFromDisk(absolute_path);
+	if (folder.isEmpty())
 	{
 		report(MSG_WARNING, uiText("The folder must be inside the data folder of the project.",
 			"Папка должна быть внутри папки data проекта."));
 		return false;
 	}
 	WireSettings settings = settings_;
-	settings.folder = folder.mid(data.size() + 1);
-	if (settings.folder.isEmpty())
-		settings.folder = QString::fromUtf8(".");
+	settings.folder = folder;
 	setSettings(settings);
 	report(MSG_INFO, QString());
 	return true;
@@ -3074,7 +3056,12 @@ bool WireBuilder::generate()
 	mesh_source_path_.clear();
 	ground_heights_.clear();
 	pole_ground_.clear();
-	rebuild(wire_ends());
+	poles_cached_ = false;
+	if (isCurveLine() && ((settings_.pole_on_ground && has_pole_assets()) || pole_snapshot() != poles_state_))
+		sync_poles();
+	QString layout_error;
+	const auto connections = wire_ends(layout_error);
+	rebuild(connections, layout_error);
 	if (wires_.isEmpty())
 	{
 		report(MSG_WARNING, !rebuild_error_.isEmpty() ? rebuild_error_ : !getMeshError().isEmpty() ? getMeshError()
@@ -3131,17 +3118,7 @@ bool WireBuilder::generate()
 	QVector<Math::Vec3> pivots;
 	for (const QVector<int> &wires : piece_wires)
 	{
-		Math::Vec3 minimum = wires_[wires.first()].samples.first();
-		Math::Vec3 maximum = minimum;
-		for (int w : wires)
-		{
-			for (const Math::Vec3 &sample : wires_[w].samples)
-			{
-				minimum = Math::min(minimum, sample);
-				maximum = Math::max(maximum, sample);
-			}
-		}
-		const Math::Vec3 pivot = (minimum + maximum) * Math::Scalar(0.5);
+		const Math::Vec3 pivot = wire_mesh_pivot(wires);
 		MeshPtr piece_mesh = Mesh::create();
 		add_wires(wires, pivot, piece_mesh);
 		for (int surface = 0; surface < piece_mesh->getNumSurfaces(); ++surface)
@@ -3157,13 +3134,12 @@ bool WireBuilder::generate()
 	// The files written over are a part of the undo step: Ctrl+Z gives them back what
 	// they had. All the files are written first, and the scene is changed only when every
 	// one of them is; the editor is kept from picking the files up on its own meanwhile.
-	SetFilesAction *file_action = new SetFilesAction;
+	auto edit = std::make_unique<GenerationAction>();
 	AssetManager::blockAutoRefresh();
 	QStringList files;
-	QVector<bool> existed;
 	{
 		QString error;
-		if (!writeMeshFiles(folder, base, meshes, file_action, files, existed, error))
+		if (!writeMeshFiles(folder, base, meshes, edit->files, files, error))
 		{
 			AssetManager::unblockAutoRefresh();
 			report(MSG_ERROR, error);
@@ -3178,12 +3154,8 @@ bool WireBuilder::generate()
 	for (int piece = 0; piece < num_pieces; ++piece)
 	{
 		const QString &file = files[piece];
-		if (existed[piece])
-			Render::reloadResource(file.toUtf8().constData());
-		else
-			AssetManager::importAssetSync(file.toUtf8().constData());
 		const UGUID guid = AssetManager::getAssetGUIDFromPath(file.toUtf8().constData());
-		const String mesh_path = guid.isValid() ? FileSystem::guidToPath(guid) : String(file.toUtf8().constData());
+		const String mesh_path = FileSystem::guidToPath(guid);
 		const QString name = QFileInfo(file).completeBaseName();
 
 		if (piece < old_pieces.size())
@@ -3228,16 +3200,14 @@ bool WireBuilder::generate()
 	AssetManager::unblockAutoRefresh();
 
 	// What is in "mesh" and is not a piece of the new wires.
+	QSet<int> retained;
+	for (const auto &piece : kept) retained.insert(piece->getID());
+	for (const auto &piece : created) retained.insert(piece->getID());
 	Vector<NodePtr> removed;
 	for (int i = 0, num = holder->getNumChildren(); i < num; ++i)
 	{
 		const NodePtr child = holder->getChild(i);
-		bool stays = false;
-		for (const NodePtr &node : kept)
-			stays = stays || node->getID() == child->getID();
-		for (const NodePtr &node : created)
-			stays = stays || node->getID() == child->getID();
-		if (!stays && child->getType() == Node::OBJECT_MESH_STATIC)
+		if (!retained.contains(child->getID()) && child->getType() == Node::OBJECT_MESH_STATIC)
 			removed.append(child);
 	}
 
@@ -3255,7 +3225,8 @@ bool WireBuilder::generate()
 	}
 	data_action->set(root_, ENDS_DATA, ends);
 	data_action->set(root_, KIND_DATA, kind.toUtf8());
-	commitGenerate(file_action, kept, kept_states, kept_transforms, created, removed, data_action);
+	commitGenerate(*edit, kept, kept_states, kept_transforms, created, removed, data_action);
+	::UnigineEditor::Undo::push(edit.release());
 
 	report(MSG_INFO, uiText("Generated %1 wires in %2 pieces, %3 triangles, in %4.",
 		"Создано проводов: %1, кусков: %2, треугольников: %3, папка: %4.")
@@ -3307,9 +3278,7 @@ void WireBuilder::update()
 {
 	if (!active_)
 		return;
-	// The poles may have moved since the last frame.
 	++frame_;
-	poles_cached_ = false;
 
 	// The line was deleted or its world closed. A node destroyed with its world reads as no
 	// node at all, so it is not root_ that tells there was a line.
@@ -3334,22 +3303,24 @@ void WireBuilder::update()
 			load_settings();
 			editor_.setClosed(settings_.closed);
 			editor_.setSurfaceFilter(settings_.ground);
-			apply_distances_to_pieces();
+			if (!damaged_settings_) apply_distances_to_pieces();
 			// The material may be another one.
 			preview_dirty_ = true;
 			notify_changed();
 		}
 	}
 
-	// A line drawn as a curve: the point held follows the mouse, the poles follow the
-	// points.
-	if (isCurveLine())
+	const bool curve = isCurveLine();
+	// Virtual poles change only in sync_poles(). Physical ones can also
+	// move, or have their attachments edited, outside this tool.
+	if (!curve || !settings_.pole_parts.isEmpty()) poles_cached_ = false;
+	if (curve)
 	{
 		editor_.update();
 		// Not while a button is held: the point may be in the hands of the manipulator.
 		if (!(QApplication::mouseButtons() & Qt::LeftButton))
 			align_points();
-		if (pole_snapshot() != poles_state_)
+		if (!damaged_settings_ && pole_snapshot() != poles_state_)
 		{
 			sync_poles();
 			notify_changed();
@@ -3357,14 +3328,14 @@ void WireBuilder::update()
 		hide_spares(root_);
 	}
 
-	const QVector<WireEnds> ends = wire_ends();
-	if (snapshot(ends) != state_)
+	QString error;
+	const QVector<WireEnds> ends = wire_ends(error);
+	if (snapshot(ends) != state_ || (ends.isEmpty() && error != rebuild_error_))
 	{
-		rebuild(ends);
+		rebuild(ends, error);
 		notify_changed();
 	}
 	update_preview();
-	update_hidden_pieces();
 	draw();
 }
 
@@ -3494,10 +3465,11 @@ void WireBuilder::update_preview()
 	if (preview_dirty_)
 	{
 		preview_dirty_ = false;
-		const Math::Vec3 pivot = wires_.first().from;
 		QVector<int> all(wires_.size());
-		for (int w = 0; w < wires_.size(); ++w)
-			all[w] = w;
+		std::iota(all.begin(), all.end(), 0);
+		// Vertex animation uses object-space positions. Anchoring the preview at the first
+		// attachment would put the ribbon's first center vertex exactly at the origin.
+		const Math::Vec3 pivot = wire_mesh_pivot(all);
 		MeshPtr mesh = Mesh::create();
 		add_wires(all, pivot, mesh);
 		for (int surface = 0; surface < mesh->getNumSurfaces(); ++surface)
@@ -3531,24 +3503,16 @@ void WireBuilder::remove_preview()
 
 void WireBuilder::update_hidden_pieces()
 {
+	if (!active_ || !hasLine()) return;
 	// The preview and the old pieces would overlap.
 	const NodePtr holder = mesh_node();
 	// Nothing to show instead (no wires at all): the pieces stay in sight.
 	if (!holder || holder->getNumChildren() == 0 || wires_.isEmpty() || is_up_to_date())
-	{
-		show_hidden_pieces();
 		return;
-	}
-	// Not an undo step: the pieces only get out of the way while the line is edited.
 	for (int i = 0, num = holder->getNumChildren(); i < num; ++i)
 	{
 		const NodePtr piece = holder->getChild(i);
-		if (piece->getType() == Node::OBJECT_MESH_STATIC && piece->isEnabled())
-		{
-			piece->setEnabled(false);
-			piece->setData(HIDDEN_DATA, "1");
-			hidden_pieces_.append(piece->getID());
-		}
+		if (piece->getType() == Node::OBJECT_MESH_STATIC) hidden_pieces_.hide(piece);
 	}
 }
 
@@ -3561,9 +3525,7 @@ void WireBuilder::show_hidden_pieces()
 			piece->removeData(HIDDEN_DATA);
 		}
 	};
-	for (int id : hidden_pieces_)
-		show(World::getNodeByID(id));
-	hidden_pieces_.clear();
+	hidden_pieces_.restore();
 	if (const NodePtr holder = hasLine() ? mesh_node() : NodePtr())
 	{
 		for (int i = 0, num = holder->getNumChildren(); i < num; ++i)

@@ -10,7 +10,9 @@
 class QAbstractSpinBox;
 class QButtonGroup;
 class QSettings;
+class QVBoxLayout;
 class QDial;
+class QEvent;
 class QHBoxLayout;
 class QKeyEvent;
 class QObject;
@@ -20,6 +22,9 @@ class QWidget;
 // Small pieces of interface the tool pages share, so that they look the same.
 namespace ArtistTool
 {
+
+// A frameless page that scrolls when the dock is too small.
+QVBoxLayout *makeScrollablePage(QWidget *page);
 
 // The folder with the plugin's own images, next to its library:
 // bin/plugins/zloy_pingvin/artist_tool/icons.
@@ -50,6 +55,9 @@ QIcon makeFigureIcon();
 // button is off and dark while it is on, so that it is seen on the light fill.
 QIcon makeToggleIcon(const QString &path);
 
+void addCurvePointButtons(QHBoxLayout *row, const QString &tooltip,
+	QToolButton *&smooth, QToolButton *&corner, QToolButton *&subdivide);
+
 // A small "back to default" button with a circular arrow.
 QToolButton *makeResetButton(const QString &tooltip, QObject *context, const std::function<void()> &reset);
 
@@ -59,29 +67,11 @@ QString toggleButtonStyle(const QString &color, const QString &off_text_color, i
 // A button of a row of alternatives with an icon and a caption: gray when off, blue
 // when on.
 QString choiceButtonStyle();
-// The main button of a page: blue, orange while checked (the mode it turns on is
-// working and the button stops it).
-QString primaryButtonStyle();
 // The Visualizer for a tool that draws with it: turned on (if it is off) while any tool
 // asks for it, back off when the last one lets it go - and only if it is still as it was
 // turned on (the user may have switched it meanwhile). Calls in pairs.
 void requestVisualizer();
 void releaseVisualizer();
-
-// A button that says "this is what to press now": green, gray while disabled.
-QString goButtonStyle();
-// A button that asks for attention - what it does is not done by itself now: blue,
-// gray while disabled.
-QString attentionButtonStyle();
-// A button of a manual step done in another tool of the editor (painting a mask): orange,
-// gray while disabled.
-QString handWorkButtonStyle();
-// A frame (a group box) of a page a little darker than the page, so that the frames stand
-// apart. A frame inside it is left as it is.
-void makeTintedFrame(QWidget *frame);
-// The rule for every tab of the window: its frames that are not inside another frame are
-// tinted (makeTintedFrame()). Frames made later (none so far) are not.
-void tintPageFrames(QWidget *page);
 
 // Six toggle buttons - X+ X- Y+ Y- Z+ Z-, each letter in the color of its axis, one
 // of them on. The ids of the buttons are 0..5 in that order (see AxisDirection).
@@ -91,12 +81,17 @@ QButtonGroup *makeAxisButtons(QHBoxLayout *layout, QObject *parent, const QStrin
 // editor's own fields: press them and drag - up or right adds, down or left takes
 // away. A plain click still adds one step.
 void enableSpinBoxDrag(QAbstractSpinBox *box);
+// Preserve compact field widths across style changes and docking.
+void keepFieldWidth(QWidget *field, int width = 0);
+bool filterFieldEvent(QObject *watched, QEvent *event);
 
 // A dial for an angle in degrees, from 'minimum' to 'maximum'. Every 'major_step'
 // degrees it has a longer mark, and while it is turned with the mouse it sticks to
 // those angles when it comes within 'snap' degrees of one. The keys still set any
 // angle.
 QDial *makeAngleDial(int minimum, int maximum, int major_step = 45, int snap = 4);
+QHBoxLayout *makeUvRotation(QDial *&dial, QObject *page, int default_angle,
+	const QString &tooltip, const QString &reset_tooltip);
 
 // Whether Esc pressed now (sent to 'watched') is the tool's to stop with: not while a
 // dialog, a menu or a popup is open, nor in a field being typed into (a rename in the
@@ -112,7 +107,8 @@ int latinKey(const QKeyEvent *key);
 
 // A header that folds and unfolds the widget under it, like the sections of the
 // editor's own tool windows.
-QToolButton *makeSectionHeader(const QString &title, QWidget *body);
+QVBoxLayout *framedSectionLayout(QToolButton *header, QWidget *body);
+QToolButton *makeFramedSectionHeader(const QString &title, QWidget *body);
 
 // Opens in 'settings' the group a tool keeps the settings of the current project in:
 // "<tool_group>/projects/<project>", the project told by the path of its data folder.

@@ -163,7 +163,7 @@ void AssetField::setValue(const QString &text, bool is_set)
 	if (name_->text() != text)
 		name_->setText(text);
 	// The default is dimmed, as an unset field of the editor.
-	name_->setStyleSheet(is_set ? QString() : QString::fromUtf8("QLineEdit { color: #8a8a8a; }"));
+	name_->setStyleSheet(is_set ? QString() : QString::fromUtf8("QLineEdit { color: #a4a8ae; }"));
 	if (reset_)
 		reset_->setEnabled(is_set);
 }

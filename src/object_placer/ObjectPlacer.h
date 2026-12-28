@@ -112,12 +112,12 @@ public:
 
 	explicit ObjectPlacer(QObject *parent = nullptr);
 	~ObjectPlacer() override;
+	void shutdown();
 
 	// Takes the asset selected in the Asset Browser, if it is a mesh or a node.
 	// Any other selection leaves the current asset as it is.
 	void updateAssetFromSelection();
 	const Asset &getAsset() const { return asset_; }
-	static QString kindLabel(AssetKind kind);
 
 	// Place empty Node Dummy nodes instead of the asset.
 	void setPlaceDummy(bool dummy);
@@ -145,6 +145,9 @@ protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
 	// The random part of where and how an object stands.
 	struct Placement
 	{
@@ -162,7 +165,6 @@ private:
 	void register_node(const Unigine::NodePtr &node);
 	void end_drag();
 
-	QWidget *find_viewport_widget(QObject *watched) const;
 	void log_ignored_click(QObject *watched);
 	Hit pick(QWidget *viewport, const QPointF &position) const;
 	void update_cursor();
@@ -170,7 +172,7 @@ private:
 	void set_cursor_color(bool allowed);
 	void hide_cursor();
 	void remove_cursor();
-	bool place(QWidget *viewport, const QPointF &position);
+	bool place(const Hit &hit);
 	Unigine::NodePtr create_node() const;
 	void notify_changed() const;
 	void report(int level, const QString &text) const;

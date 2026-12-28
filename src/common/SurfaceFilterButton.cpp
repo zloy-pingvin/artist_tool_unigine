@@ -56,20 +56,13 @@ SurfaceFilterButton::SurfaceFilterButton(const Texts &texts, QWidget *parent)
 	layout->setSpacing(4);
 
 	button_ = new QPushButton;
+	button_->setObjectName("surfaceFilter");
 	button_->setIcon(makeFilterIcon());
 	button_->setIconSize(QSize(14, 14));
 	button_->setMinimumHeight(24);
 	// The text is cut to the width of the field, so it must not ask for more room.
 	button_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
 	button_->installEventFilter(this);
-	// A lighter field with the list of what is checked, like the filter of the
-	// Cluster Paint mode.
-	button_->setStyleSheet(QString::fromUtf8(
-		"QPushButton { background-color: #5c6066; color: #f0f0f0; border: none; border-radius: 3px;"
-		" padding: 3px 22px 3px 7px; text-align: left; }"
-		"QPushButton:hover, QPushButton:pressed { background-color: #6b6f76; }"
-		"QPushButton::menu-indicator { subcontrol-origin: padding; subcontrol-position: right center;"
-		" right: 7px; }"));
 	button_->setToolTip(texts.tooltip);
 
 	QMenu *menu = new QMenu(button_);

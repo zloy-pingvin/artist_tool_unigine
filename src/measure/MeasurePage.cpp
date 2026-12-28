@@ -8,14 +8,12 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
-#include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
-#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSettings>
 #include <QStringList>
@@ -36,7 +34,7 @@ const char SETTINGS_ORGANIZATION[] = "zloy_pingvin";
 const char SETTINGS_APPLICATION[] = "artist_tool";
 const char SETTINGS_GROUP[] = "measure";
 
-const int BUTTON_HEIGHT = 28;
+const int BUTTON_HEIGHT = 30;
 const QSize BUTTON_ICON_SIZE(16, 16);
 // The most rows the results have.
 const int MAX_RESULT_ROWS = 5;
@@ -154,17 +152,8 @@ void MeasurePage::hideEvent(QHideEvent *event)
 
 void MeasurePage::build_ui()
 {
-	QVBoxLayout *page_layout = new QVBoxLayout(this);
-	page_layout->setContentsMargins(0, 0, 0, 0);
-
-	QScrollArea *scroll = new QScrollArea;
-	scroll->setFrameShape(QFrame::NoFrame);
-	scroll->setWidgetResizable(true);
-	page_layout->addWidget(scroll);
-
-	QWidget *content = new QWidget;
-	scroll->setWidget(content);
-	QVBoxLayout *layout = new QVBoxLayout(content);
+	QVBoxLayout *layout = makeScrollablePage(this);
+	layout->setSpacing(6);
 
 	QLabel *description = new QLabel(uiText(
 		"Measures distances and angles between points clicked in the viewport. The "
@@ -212,7 +201,6 @@ void MeasurePage::build_ui()
 		"Колесо мыши - рост человека +/- 5 см (в режиме «[[Person|Человек]]»; над фигурой - её собственный)\n"
 		"Alt + ЛКМ - камера редактора (инструмент её не перехватывает)"));
 	hotkeys->setWordWrap(true);
-	hotkeys->setContentsMargins(6, 2, 6, 6);
 	hotkeys->setToolTip(loc_.tip(
 		"LMB - the left mouse button. The keys work while the mouse is over the viewport.\n"
 		"A lock holds one span, from the point before: after the point is put the next "
@@ -226,12 +214,11 @@ void MeasurePage::build_ui()
 		"При фиксации вершина или точка под курсором переносится на ось или плоскость - "
 		"например, Z и вершина дают её высоту над предыдущей точкой."));
 
-	hotkeys_header_ = makeSectionHeader(loc_.hotkeys("Hotkeys", "Горячие клавиши"), hotkeys);
+	hotkeys_header_ = makeFramedSectionHeader(loc_.hotkeys("Hotkeys", "Горячие клавиши"), hotkeys);
 	hotkeys_header_->setToolTip(loc_.tip(
 		"Keys and mouse actions of the tool.",
 		"Клавиши и действия мышью для этого инструмента."));
-	layout->addWidget(hotkeys_header_);
-	layout->addWidget(hotkeys);
+	layout->addLayout(framedSectionLayout(hotkeys_header_, hotkeys));
 
 	layout->addStretch(1);
 }
@@ -253,7 +240,7 @@ QWidget *MeasurePage::build_tool_group()
 		button->setCheckable(true);
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setToolTip(tooltip);
-		button->setStyleSheet(choiceButtonStyle());
+		button->setProperty("artistChoice", true);
 		buttons.append(button);
 		return button;
 	};
@@ -391,7 +378,7 @@ QWidget *MeasurePage::build_tool_group()
 		"Когда окно плагина закрыто, они не показываются."));
 	layout->addWidget(only_on_tab_, 5, 0, 1, 2);
 
-	QSize button_size;
+	QSize button_size(0, 28);
 	for (QToolButton *button : buttons)
 		button_size = button_size.expandedTo(button->sizeHint());
 	for (QToolButton *button : buttons)
@@ -402,7 +389,7 @@ QWidget *MeasurePage::build_tool_group()
 	measure_button_->setMinimumHeight(BUTTON_HEIGHT);
 	measure_button_->setIcon(makeRulerIcon());
 	measure_button_->setIconSize(BUTTON_ICON_SIZE);
-	measure_button_->setStyleSheet(primaryButtonStyle());
+	measure_button_->setProperty("artistAction", "accent");
 	measure_button_->setToolTip(loc_.tip(
 		"While it is on, every left click in the viewport puts a point of a measurement. "
 		"It is on when the tab is first opened; leaving the tab or Esc turns it "
@@ -440,6 +427,7 @@ QWidget *MeasurePage::build_result_group()
 	result_grid_ = new QGridLayout;
 	result_grid_->setColumnStretch(1, 1);
 	result_grid_->setHorizontalSpacing(12);
+	result_grid_->setVerticalSpacing(3);
 	for (int i = 0; i < MAX_RESULT_ROWS; ++i)
 	{
 		ResultRow row;
@@ -457,6 +445,7 @@ QWidget *MeasurePage::build_result_group()
 	layout->addLayout(result_grid_);
 
 	QHBoxLayout *buttons = new QHBoxLayout;
+	buttons->setSpacing(4);
 	copy_button_ = new QPushButton(uiText("Copy", "Копировать"));
 	copy_button_->setIcon(QIcon(QString::fromUtf8(":/images/icon_copy.png")));
 	copy_button_->setIconSize(BUTTON_ICON_SIZE);
@@ -478,6 +467,8 @@ QWidget *MeasurePage::build_result_group()
 	clear_button_->setIconSize(BUTTON_ICON_SIZE);
 	clear_button_->setToolTip(loc_.tip("Remove all the measurements.", "Убрать все замеры."));
 	buttons->addWidget(clear_button_);
+	for (auto *button : {copy_button_, delete_button_, clear_button_})
+		button->setMinimumHeight(28);
 	buttons->addStretch(1);
 	layout->addLayout(buttons);
 

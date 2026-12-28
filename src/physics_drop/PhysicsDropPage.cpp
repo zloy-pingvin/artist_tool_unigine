@@ -1,5 +1,6 @@
 #include "PhysicsDropPage.h"
 #include "AssetField.h"
+#include "ShapeDiagram.h"
 #include "SurfaceFilterButton.h"
 #include "UiHelpers.h"
 
@@ -15,7 +16,6 @@
 #include <QEvent>
 #include <QFileInfo>
 #include <QFormLayout>
-#include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -24,9 +24,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
-#include <QPlainTextEdit>
 #include <QPushButton>
-#include <QScrollArea>
 #include <QSettings>
 #include <QSlider>
 #include <QSpinBox>
@@ -34,7 +32,8 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
-#include <QWheelEvent>
+
+#include <optional>
 
 using namespace Unigine;
 using ::UnigineEditor::Selection;
@@ -68,20 +67,16 @@ enum BrushColumn
 
 const int DIAL_SIZE = 56;
 
-// The buttons under a list of assets, the same as in the other tools.
-const int LIST_BUTTON_HEIGHT = 28;
+// Keep selection and asset rows aligned with the rest of the panel.
+const int BUTTON_HEIGHT = 28;
 
 // How many of the last messages stay under the buttons.
 const int MAX_NOTICES = 3;
 
-// New objects seen less than that on average are removed on applying. Measured on a loose pile of 900 in
-// walls, about 10 objects across: of them go 25%, 39%, 53%; pixels that change, seen from all around: 0.06%,
-// 0.4%, 2.3%.
-const float HIDDEN_LEVELS[] = {0.0f, 0.002f, 0.01f, 0.05f};
-const int NUM_HIDDEN_LEVELS = 4;
-const int DEFAULT_HIDDEN_LEVEL = 2;
-// What is dragged was in the world before: it goes only when asked.
-const int DEFAULT_DRAG_HIDDEN_LEVEL = 0;
+// Objects seen less than that on average are removed on applying. Measured on a loose pile of 900 in walls,
+// about 10 objects across: 39% of them go, and 0.4% of the pixels change, seen from all around (0.002: 25%
+// and 0.06%; 0.05: 53% and 2.3%).
+const float LEAST_SEEN = 0.01f;
 
 // The letter of an axis in its color, in the middle of a dial, not of a dial with what is written under it.
 QLabel *make_axis_letter(int axis)
@@ -194,7 +189,7 @@ PhysicsDropPage::PhysicsDropPage(QWidget *parent)
 {
 	drop_ = new PhysicsDrop(this);
 	drop_->on_changed = [this]() { refresh(); };
-	drop_->on_message = [this](int level, const QString &text) { append_log(level, text); };
+	drop_->on_message = [this](int level, const QString &text) { add_notice(level, text); };
 	brush_ = new PhysicsBrush(drop_, this);
 	brush_->on_settings_changed = [this]() {
 		// The wheel changed something: the fields show it.
@@ -277,12 +272,7 @@ QSlider *PhysicsDropPage::make_slider(QSpinBox *&box, int minimum, int maximum, 
 
 QWidget *PhysicsDropPage::make_dial(QDial *&dial, const QString &caption, const QString &tooltip)
 {
-	dial = new QDial;
-	dial->setRange(-180, 180);
-	dial->setSingleStep(1);
-	dial->setPageStep(15);
-	dial->setNotchesVisible(true);
-	dial->setNotchTarget(12.0);
+	dial = makeAngleDial(-180, 180, 0);
 	dial->setFixedSize(DIAL_SIZE, DIAL_SIZE);
 	dial->setToolTip(tooltip);
 	dial->setFocusPolicy(Qt::StrongFocus);
@@ -323,27 +313,6 @@ QWidget *PhysicsDropPage::make_angle_cell(QDial *&min_dial, QDial *&max_dial, co
 	return cell;
 }
 
-QHBoxLayout *PhysicsDropPage::make_hidden_row(QButtonGroup *&group, const QString &tooltip)
-{
-	group = new QButtonGroup(this);
-	QHBoxLayout *row = new QHBoxLayout;
-	row->setSpacing(2);
-	const QString names[NUM_HIDDEN_LEVELS] = {uiText("No", "Нет"), uiText("Little", "Мало"), uiText("Medium", "Средне"), uiText("Much", "Много")};
-	for (int i = 0; i < NUM_HIDDEN_LEVELS; ++i)
-	{
-		QToolButton *button = new QToolButton;
-		button->setText(names[i]);
-		button->setCheckable(true);
-		button->setFocusPolicy(Qt::NoFocus);
-		button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-		button->setToolTip(tooltip);
-		button->setStyleSheet(choiceButtonStyle());
-		group->addButton(button, i);
-		row->addWidget(button);
-	}
-	return row;
-}
-
 void PhysicsDropPage::set_up_number_field(QAbstractSpinBox *box)
 {
 	box->setFocusPolicy(Qt::StrongFocus);
@@ -353,27 +322,7 @@ void PhysicsDropPage::set_up_number_field(QAbstractSpinBox *box)
 
 bool PhysicsDropPage::eventFilter(QObject *watched, QEvent *event)
 {
-	// The wheel scrolls the page, it does not change the field that happens to be under the mouse.
-	if (event->type() == QEvent::Wheel)
-	{
-		const QWidget *widget = qobject_cast<QWidget *>(watched);
-		if (widget && !widget->hasFocus())
-		{
-			event->ignore();
-			return true;
-		}
-
-		// One wheel notch turns a dial by exactly one degree (Qt would turn it by several, as many as
-		// the system scrolls lines per notch).
-		if (QDial *dial = qobject_cast<QDial *>(watched))
-		{
-			const int delta = static_cast<QWheelEvent *>(event)->angleDelta().y();
-			if (delta != 0)
-				dial->setValue(dial->value() + (delta > 0 ? 1 : -1));
-			event->accept();
-			return true;
-		}
-	}
+	if (filterFieldEvent(watched, event)) return true;
 	// A click into a number field selects the whole number, so that a new one can be
 	// typed right away.
 	if (event->type() == QEvent::FocusIn)
@@ -386,18 +335,7 @@ bool PhysicsDropPage::eventFilter(QObject *watched, QEvent *event)
 
 void PhysicsDropPage::build_ui()
 {
-	QVBoxLayout *page_layout = new QVBoxLayout(this);
-	page_layout->setContentsMargins(0, 0, 0, 0);
-
-	// The page is taller than a docked window usually is.
-	QScrollArea *scroll = new QScrollArea;
-	scroll->setFrameShape(QFrame::NoFrame);
-	scroll->setWidgetResizable(true);
-	page_layout->addWidget(scroll);
-
-	QWidget *content = new QWidget;
-	scroll->setWidget(content);
-	QVBoxLayout *layout = new QVBoxLayout(content);
+	QVBoxLayout *layout = makeScrollablePage(this);
 
 	// The text is of a different length in every mode: above the buttons it would make them jump.
 	layout->addWidget(build_modes());
@@ -417,6 +355,7 @@ void PhysicsDropPage::build_ui()
 		"Физика идёт только внутри этой сферы перед камерой; что снаружи, стоит на месте. Число - её "
 		"радиус, галка только рисует её.");
 	QHBoxLayout *view_row = new QHBoxLayout;
+	view_row->setSpacing(6);
 	view_row->addWidget(new QLabel(uiText("In the viewport", "Во вьюпорте")));
 	show_dome_ = new QCheckBox(uiText("Dome", "Купол"));
 	show_dome_->setToolTip(dome_tooltip);
@@ -446,7 +385,6 @@ void PhysicsDropPage::build_ui()
 	status_label_->setWordWrap(true);
 	layout->addWidget(status_label_);
 
-	// The log is usually folded: what is not to be missed is here as well.
 	notice_label_ = new QLabel;
 	notice_label_->setWordWrap(true);
 	notice_label_->setVisible(false);
@@ -454,24 +392,10 @@ void PhysicsDropPage::build_ui()
 
 	hotkeys_ = new QLabel;
 	hotkeys_->setWordWrap(true);
-	hotkeys_->setContentsMargins(6, 2, 6, 6);
-	hotkeys_header_ = makeSectionHeader(loc_.hotkeys("Hotkeys", "Горячие клавиши"), hotkeys_);
+	hotkeys_header_ = makeFramedSectionHeader(loc_.hotkeys("Hotkeys", "Горячие клавиши"), hotkeys_);
 	hotkeys_header_->setToolTip(loc_.tip("Keys and mouse actions of the tool.", "Клавиши и действия мышью для этого инструмента."));
-	layout->addWidget(hotkeys_header_);
-	layout->addWidget(hotkeys_);
+	layout->addLayout(framedSectionLayout(hotkeys_header_, hotkeys_));
 
-	log_ = new QPlainTextEdit;
-	log_->setReadOnly(true);
-	log_->setMaximumBlockCount(500);
-	log_->setFixedHeight(160);
-	const QString log_tooltip = loc_.tip(
-		"The shape every object got, and how it went.",
-		"Какую форму получил каждый объект и как всё прошло.");
-	log_->setToolTip(log_tooltip);
-	log_header_ = makeSectionHeader(uiText("Log", "Журнал"), log_);
-	log_header_->setToolTip(log_tooltip);
-	layout->addWidget(log_header_);
-	layout->addWidget(log_);
 	layout->addStretch(1);
 }
 
@@ -480,7 +404,7 @@ QWidget *PhysicsDropPage::build_modes()
 	QWidget *row = new QWidget;
 	QHBoxLayout *layout = new QHBoxLayout(row);
 	layout->setContentsMargins(0, 0, 0, 0);
-	layout->setSpacing(2);
+	layout->setSpacing(3);
 
 	struct ModeName
 	{
@@ -510,7 +434,7 @@ QWidget *PhysicsDropPage::build_modes()
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 		button->setToolTip(mode.tooltip);
-		button->setStyleSheet(choiceButtonStyle());
+		button->setMinimumHeight(BUTTON_HEIGHT);
 		mode_->addButton(button, mode.id);
 		mode_buttons_.append(button);
 		layout->addWidget(button);
@@ -535,14 +459,15 @@ QGroupBox *PhysicsDropPage::build_assets_group()
 	layout->addWidget(assets_empty_);
 
 	assets_rows_ = new QVBoxLayout;
-	assets_rows_->setSpacing(2);
+	assets_rows_->setSpacing(3);
 	layout->addLayout(assets_rows_);
 
 	QHBoxLayout *buttons = new QHBoxLayout;
+	buttons->setSpacing(4);
 	QPushButton *add = new QPushButton(uiText("Add Selected Assets", "Добавить выбранные ассеты"));
 	add->setIcon(QIcon(QString::fromUtf8(":/images/mods/icon_object_mode.png")));
 	add->setIconSize(QSize(16, 16));
-	add->setMinimumHeight(LIST_BUTTON_HEIGHT);
+	add->setMinimumHeight(BUTTON_HEIGHT);
 	add->setFocusPolicy(Qt::NoFocus);
 	add->setToolTip(loc_.tip(
 		"Add the meshes and nodes selected in the Asset Browser. Every new object is a random asset of the list.",
@@ -552,7 +477,7 @@ QGroupBox *PhysicsDropPage::build_assets_group()
 	assets_clear_ = new QPushButton(uiText("Clear", "Очистить"));
 	assets_clear_->setIcon(QIcon(QString::fromUtf8(":/images/icon_delete_trash.png")));
 	assets_clear_->setIconSize(QSize(16, 16));
-	assets_clear_->setMinimumHeight(LIST_BUTTON_HEIGHT);
+	assets_clear_->setMinimumHeight(BUTTON_HEIGHT);
 	assets_clear_->setFocusPolicy(Qt::NoFocus);
 	assets_clear_->setToolTip(loc_.tip("Remove all the assets from the list.", "Убрать все ассеты из списка."));
 	connect(assets_clear_, &QPushButton::clicked, this, [this]() {
@@ -573,28 +498,28 @@ QGroupBox *PhysicsDropPage::build_brush_group()
 	QGridLayout *form = new QGridLayout(brush_group_);
 	form->setColumnStretch(COLUMN_FIELD_1, 1);
 	form->setColumnStretch(COLUMN_FIELD_2, 1);
-	const auto add_label = [form](int row, const QString &name, const QString &tooltip) {
-		QLabel *label = new QLabel(name);
+	const auto add_label = [form](int row, BrushColumn column, const QString &name, const QString &tooltip,
+	                              std::optional<ShapeDiagram> diagram = std::nullopt) {
+		auto *label = new QLabel(name);
 		label->setToolTip(tooltip);
-		form->addWidget(label, row, COLUMN_LABEL);
-	};
-	const auto add_second_caption = [form](int row, const QString &name, const QString &tooltip) {
-		QLabel *label = new QLabel(name);
-		label->setToolTip(tooltip);
-		label->setContentsMargins(8, 0, 0, 0);
-		form->addWidget(label, row, COLUMN_CAPTION_2);
+		if (column == COLUMN_CAPTION_2)
+		{
+			label->setContentsMargins(8, 0, 0, 0);
+			if (!diagram) label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+		}
+		form->addWidget(diagram ? shape_label(label, *diagram) : label, row, column);
 	};
 	int form_row = 0;
 
 	const QString count_tooltip = loc_.tip("How many objects one click puts down.", "Сколько объектов насыпает один клик.");
-	add_label(form_row, uiText("Per click", "За клик"), count_tooltip);
+	add_label(form_row, COLUMN_LABEL, uiText("Per click", "За клик"), count_tooltip);
 	form->addWidget(make_slider(count_, 1, 50, count_tooltip), form_row, COLUMN_FIELD_1, 1, 2);
 	form->addWidget(count_, form_row++, COLUMN_FIELD_2);
 
 	const QString rate_tooltip = loc_.tip(
 		"How many objects a second are poured while the button is held.",
 		"Сколько объектов в секунду сыплется, пока кнопка зажата.");
-	add_label(form_row, uiText("Per second", "В секунду"), rate_tooltip);
+	add_label(form_row, COLUMN_LABEL, uiText("Per second", "В секунду"), rate_tooltip);
 	form->addWidget(make_slider(rate_, 1, 50, rate_tooltip), form_row, COLUMN_FIELD_1, 1, 2);
 	form->addWidget(rate_, form_row++, COLUMN_FIELD_2);
 
@@ -604,22 +529,20 @@ QGroupBox *PhysicsDropPage::build_brush_group()
 	height_ = make_spin_box(0.0, 100.0, 0.1, 2, loc_.tip(
 		"How high above the surface the objects appear, in units. Ctrl + wheel over the viewport changes it.",
 		"На какой высоте над поверхностью появляются объекты, в юнитах. Меняется через Ctrl + колесо над вьюпортом."));
-	add_label(form_row, uiText("Radius", "Радиус"), radius_->toolTip());
+	add_label(form_row, COLUMN_LABEL, uiText("Radius", "Радиус"), radius_->toolTip(), ShapeDiagram::Radius);
 	form->addWidget(radius_, form_row, COLUMN_FIELD_1);
-	add_second_caption(form_row, uiText("Height", "Высота"), height_->toolTip());
+	add_label(form_row, COLUMN_CAPTION_2, uiText("Height", "Высота"), height_->toolTip(), ShapeDiagram::Height);
 	form->addWidget(height_, form_row++, COLUMN_FIELD_2);
 
 	const QString scale_tooltip = loc_.tip(
 		"Every object gets a random scale between Min and Max. 1 - the original size.",
 		"Каждый объект получает случайный масштаб между [[Min|Мин]] и [[Max|Макс]]. 1 - исходный размер.");
-	add_label(form_row, uiText("Scale", "Масштаб"), scale_tooltip);
+	add_label(form_row, COLUMN_LABEL, uiText("Scale", "Масштаб"), scale_tooltip, ShapeDiagram::Scale);
 	scale_min_ = make_spin_box(0.001, 1000.0, 0.05, 3, scale_tooltip);
 	scale_max_ = make_spin_box(0.001, 1000.0, 0.05, 3, scale_tooltip);
-	QLabel *scale_min_caption = new QLabel(uiText("Min", "Мин"));
-	scale_min_caption->setToolTip(scale_tooltip);
-	form->addWidget(scale_min_caption, form_row, COLUMN_CAPTION_1);
+	add_label(form_row, COLUMN_CAPTION_1, uiText("Min", "Мин"), scale_tooltip);
 	form->addWidget(scale_min_, form_row, COLUMN_FIELD_1);
-	add_second_caption(form_row, uiText("Max", "Макс"), scale_tooltip);
+	add_label(form_row, COLUMN_CAPTION_2, uiText("Max", "Макс"), scale_tooltip);
 	form->addWidget(scale_max_, form_row, COLUMN_FIELD_2);
 	form->addWidget(makeResetButton(reset_tooltip, this, [this, defaults]() {
 		updating_ = true;
@@ -633,7 +556,7 @@ QGroupBox *PhysicsDropPage::build_brush_group()
 		"Every object is turned by a random angle between Min and Max, in degrees. Min -180 and Max 180 - any direction.",
 		"Каждый объект поворачивается на случайный угол между [[Min|Мин]] и [[Max|Макс]], в градусах. "
 		"[[Min|Мин]] -180 и [[Max|Макс]] 180 - любое направление.");
-	add_label(form_row, uiText("Rotation", "Поворот"), rotation_tooltip);
+	add_label(form_row, COLUMN_LABEL, uiText("Rotation", "Поворот"), rotation_tooltip, ShapeDiagram::Rotation);
 	// From the left edge of the fields to their right edge, with even gaps; X has its letter among the
 	// captions, for its dials to start where the fields do.
 	form->addWidget(make_axis_letter(0), form_row, COLUMN_CAPTION_1, Qt::AlignRight | Qt::AlignTop);
@@ -661,6 +584,7 @@ QGroupBox *PhysicsDropPage::build_brush_group()
 
 	clear_new_ = new QPushButton(uiText("Remove All Poured", "Убрать всё насыпанное"));
 	clear_new_->setIcon(QIcon(QString::fromUtf8(":/images/icon_delete_trash.png")));
+	clear_new_->setMinimumHeight(BUTTON_HEIGHT);
 	clear_new_->setFocusPolicy(Qt::NoFocus);
 	clear_new_->setToolTip(loc_.tip(
 		"Remove the new objects of this session; the session goes on.",
@@ -691,7 +615,7 @@ QGroupBox *PhysicsDropPage::build_drag_group()
 		"Гизмо - клик выделяет объект, а двигать и поворачивать его можно гизмо редактора.");
 	take_with_ = new QButtonGroup(this);
 	QHBoxLayout *take_row = new QHBoxLayout;
-	take_row->setSpacing(2);
+	take_row->setSpacing(3);
 	const QString take_names[] = {uiText("Mouse", "Мышью"), uiText("Gizmo", "Гизмо")};
 	const QIcon take_icons[] = {QIcon(QString::fromUtf8(":/images/icons_smudge.png")),
 		QIcon(QString::fromUtf8(":/images/tools/icon_translate.png"))};
@@ -706,7 +630,7 @@ QGroupBox *PhysicsDropPage::build_drag_group()
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 		button->setToolTip(take_tooltip);
-		button->setStyleSheet(choiceButtonStyle());
+		button->setMinimumHeight(BUTTON_HEIGHT);
 		take_with_->addButton(button, i);
 		take_row->addWidget(button);
 	}
@@ -718,14 +642,20 @@ QGroupBox *PhysicsDropPage::build_drag_group()
 	take_label->setToolTip(take_tooltip);
 	form->addRow(take_label, take_row);
 
-	form->addRow(uiText("Zone", "Зона"), zone_);
+	const auto add_size = [form](const QString &title, ShapeDiagram diagram, QDoubleSpinBox *field) {
+		auto *label = new QLabel(title);
+		label->setBuddy(field);
+		label->setToolTip(field->toolTip());
+		form->addRow(shape_label(label, diagram), field);
+	};
+	add_size(uiText("Zone", "Зона"), ShapeDiagram::Zone, zone_);
 
 	max_size_ = make_spin_box(0.05, 100.0, 0.25, 2, loc_.tip(
 		"Bigger objects do not move: they are what the others lie on. Size across, in units. "
 		"Objects with the Immovable flag do not move either.",
 		"Объекты крупнее не двигаются: на них лежат остальные. Размер по диагонали, в юнитах. "
 		"Объекты с флагом Immovable тоже не двигаются."));
-	form->addRow(uiText("Max size", "Макс. размер"), max_size_);
+	add_size(uiText("Max size", "Макс. размер"), ShapeDiagram::MaxSize, max_size_);
 
 	force_ = make_spin_box(0.5, 100.0, 1.0, 1, loc_.tip(
 		"How hard Shift pushes and Ctrl pulls.",
@@ -776,7 +706,7 @@ QGroupBox *PhysicsDropPage::build_options_group()
 	shape_->setExclusive(true);
 	QGridLayout *shape_grid = new QGridLayout;
 	shape_grid->setContentsMargins(0, 0, 0, 0);
-	shape_grid->setSpacing(2);
+	shape_grid->setSpacing(3);
 	int shape_index = 0;
 	for (const ShapeName &shape : shapes)
 	{
@@ -789,7 +719,7 @@ QGroupBox *PhysicsDropPage::build_options_group()
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 		button->setToolTip(shape_tooltip);
-		button->setStyleSheet(choiceButtonStyle());
+		button->setMinimumHeight(BUTTON_HEIGHT);
 		shape_->addButton(button, shape.id);
 		// The first row - what follows the mesh, the second - the simple shapes; both go the whole width.
 		const int row = shape_index < 3 ? 0 : 1;
@@ -800,9 +730,9 @@ QGroupBox *PhysicsDropPage::build_options_group()
 	}
 	for (int column = 0; column < 12; ++column)
 		shape_grid->setColumnStretch(column, 1);
-	QLabel *shape_label = new QLabel(uiText("Shape", "Форма"));
-	shape_label->setToolTip(shape_tooltip);
-	options_layout_->addRow(shape_label, shape_grid);
+	QLabel *shape_title = new QLabel(uiText("Shape", "Форма"));
+	shape_title->setToolTip(shape_tooltip);
+	options_layout_->addRow(shape_title, shape_grid);
 
 	ignore_own_shapes_ = new QCheckBox(uiText("Ignore Prepared Shapes", "Без заготовленных шейпов"));
 	ignore_own_shapes_->setToolTip(loc_.tip(
@@ -864,8 +794,25 @@ QGroupBox *PhysicsDropPage::build_options_group()
 		"The objects fall and move without turning, whatever hits them.",
 		"Объекты падают и двигаются, не поворачиваясь, что бы их ни задело."));
 
+	// Big things fall and move slowly to the eye. Any value between works: it is a time scale.
+	physics_speed_ = new QDoubleSpinBox;
+	physics_speed_->setRange(1.0, 3.0);
+	physics_speed_->setSingleStep(0.05);
+	physics_speed_->setDecimals(2);
+	physics_speed_->setToolTip(loc_.tip(
+		"How many times faster than in reality the physics goes: falls, drags and pushes.\n"
+		"Big rocks look slow at 1. The gravity of the world is back afterwards.",
+		"Во сколько раз быстрее реального идёт физика: падение, перетаскивание, толчки.\n"
+		"Большие камни при 1 выглядят медленными. Гравитация мира потом прежняя."));
+	set_up_number_field(physics_speed_);
+	QLabel *speed_label = new QLabel(uiText("Physics Speed", "Скорость физики"));
+	speed_label->setToolTip(physics_speed_->toolTip());
+	speed_label->setContentsMargins(8, 0, 0, 0);
+
 	QHBoxLayout *motion_row = new QHBoxLayout;
 	motion_row->addWidget(friction_);
+	motion_row->addWidget(speed_label);
+	motion_row->addWidget(physics_speed_);
 	motion_row->addWidget(max_time_label_);
 	motion_row->addWidget(max_time_);
 	motion_row->addSpacing(8);
@@ -892,7 +839,7 @@ QGroupBox *PhysicsDropPage::build_result_group()
 		"где есть не только меши, остаются нодами.");
 	result_ = new QButtonGroup(this);
 	result_row_ = new QHBoxLayout;
-	result_row_->setSpacing(2);
+	result_row_->setSpacing(3);
 	const QString results[] = {uiText("Nodes", "Ноды"), uiText("Cluster", "Кластер")};
 	for (int i = 0; i < 2; ++i)
 	{
@@ -902,7 +849,7 @@ QGroupBox *PhysicsDropPage::build_result_group()
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 		button->setToolTip(result_tooltip);
-		button->setStyleSheet(choiceButtonStyle());
+		button->setMinimumHeight(BUTTON_HEIGHT);
 		result_->addButton(button, i);
 		result_row_->addWidget(button);
 	}
@@ -911,27 +858,76 @@ QGroupBox *PhysicsDropPage::build_result_group()
 	result_label->setToolTip(result_tooltip);
 	result_layout_->addRow(result_label, result_row_);
 
-	const QString hidden_tooltip = loc_.tip(
-		"On Apply, new objects hidden inside the pile are removed: it looks the same with fewer objects.\n"
-		"The more goes, the more shows through the gaps. Do not move such a pile: it is hollow.",
-		"При применении новые объекты, спрятанные внутри кучи, убираются: она выглядит так же, а объектов меньше.\n"
-		"Чем больше убрано, тем заметнее просветы. Такую кучу лучше не двигать: она пустая внутри.");
-	hidden_row_ = make_hidden_row(hidden_, hidden_tooltip);
-	connect(hidden_, &QButtonGroup::idClicked, this, [this](int id) { drop_->setLeastSeen(HIDDEN_LEVELS[id]); });
-	QLabel *hidden_label = new QLabel(uiText("Remove Hidden", "Убрать скрытые"));
-	hidden_label->setToolTip(hidden_tooltip);
-	result_layout_->addRow(hidden_label, hidden_row_);
+	// Where the pile goes.
+	const QString parent_tooltip = loc_.tip(
+		"The new objects go into this node, in a group of their own. World root - to the end of the World Hierarchy.",
+		"Новые объекты кладутся в эту ноду, своей группой. [[World root|Корень мира]] - в конец списка World Hierarchy.");
+	parent_row_ = new QHBoxLayout;
+	parent_row_->setSpacing(3);
+	parent_label_ = new QLabel;
+	parent_label_->setToolTip(parent_tooltip);
+	parent_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	parent_row_->addWidget(parent_label_, 1);
+	QToolButton *parent_select = new QToolButton;
+	parent_select->setText(uiText("Use selected", "Взять выделенную"));
+	parent_select->setIcon(QIcon(QString::fromUtf8(":/images/icon_stack.png")));
+	parent_select->setIconSize(QSize(16, 16));
+	parent_select->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	parent_select->setFocusPolicy(Qt::NoFocus);
+	parent_select->setMinimumHeight(BUTTON_HEIGHT);
+	parent_select->setToolTip(loc_.tip("Make the node selected in the World Hierarchy the parent of the new objects.",
+		"Сделать ноду, выделенную в World Hierarchy, родителем новых объектов."));
+	connect(parent_select, &QToolButton::clicked, this, [this]() {
+		const SelectorNodes *selector = Selection::getSelectorNodes();
+		if (!selector || selector->empty())
+		{
+			add_notice(PhysicsDrop::MSG_WARNING, uiText("Select a node in the World Hierarchy to use it as the parent.",
+				"Выделите ноду в World Hierarchy, чтобы сделать её родителем."));
+			return;
+		}
+		drop_->setPileParent(selector->getNodes()[0]);
+		refresh();
+	});
+	parent_row_->addWidget(parent_select);
+	parent_clear_ = new QToolButton;
+	parent_clear_->setText(uiText("Clear", "Сбросить"));
+	parent_clear_->setIcon(QIcon(QString::fromUtf8(":/images/icon_delete_trash.png")));
+	parent_clear_->setIconSize(QSize(16, 16));
+	parent_clear_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+	parent_clear_->setFocusPolicy(Qt::NoFocus);
+	parent_clear_->setMinimumHeight(BUTTON_HEIGHT);
+	parent_clear_->setToolTip(loc_.tip("Put the new objects into the world root again.", "Снова класть новые объекты в корень мира."));
+	connect(parent_clear_, &QToolButton::clicked, this, [this]() {
+		drop_->setPileParent(NodePtr());
+		refresh();
+	});
+	parent_row_->addWidget(parent_clear_);
+	QLabel *parent_title = new QLabel(uiText("Parent", "Родитель"));
+	parent_title->setToolTip(parent_tooltip);
+	result_layout_->addRow(parent_title, parent_row_);
 
-	const QString drag_hidden_tooltip = loc_.tip(
-		"On Apply, objects that took part and are hidden inside a pile are removed from the world: it looks the "
-		"same with fewer objects. Ctrl+Z brings them back. Do not move such a pile: it is hollow.",
-		"При применении объекты, которые участвовали и спрятаны внутри кучи, удаляются из мира: она выглядит "
-		"так же, а объектов меньше. Ctrl+Z вернёт их. Такую кучу лучше не двигать: она пустая внутри.");
-	drag_hidden_row_ = make_hidden_row(drag_hidden_, drag_hidden_tooltip);
-	connect(drag_hidden_, &QButtonGroup::idClicked, this, [this](int id) { drop_->setLeastSeenExisting(HIDDEN_LEVELS[id]); });
-	QLabel *drag_hidden_label = new QLabel(uiText("Remove Hidden", "Убрать скрытые"));
-	drag_hidden_label->setToolTip(drag_hidden_tooltip);
-	result_layout_->addRow(drag_hidden_label, drag_hidden_row_);
+	hidden_ = new QCheckBox(uiText("Remove Hidden", "Убрать скрытые"));
+	hidden_->setToolTip(loc_.tip(
+		"New objects hidden inside the pile are removed: it looks the same with fewer objects. "
+		"Do not move such a pile: it is hollow.",
+		"Новые объекты, спрятанные внутри кучи, убираются: она выглядит так же, а объектов меньше. "
+		"Такую кучу лучше не двигать: она пустая внутри."));
+	connect(hidden_, &QCheckBox::toggled, this, [this](bool on) { drop_->setLeastSeen(on ? LEAST_SEEN : 0.0f); });
+	result_layout_->addRow(hidden_);
+
+	// One for each mode: what is on while dragging is not to remove anything from a drop unasked.
+	const QString existing_hidden_tooltip = loc_.tip(
+		"Objects that took part and are hidden inside a pile are removed from the world: it looks the same with "
+		"fewer objects. Ctrl+Z brings them back. Do not move such a pile: it is hollow.",
+		"Объекты, которые участвовали и спрятаны внутри кучи, удаляются из мира: она выглядит так же, а объектов "
+		"меньше. Ctrl+Z вернёт их. Такую кучу лучше не двигать: она пустая внутри.");
+	for (QCheckBox **box : {&drag_hidden_, &drop_hidden_})
+	{
+		*box = new QCheckBox(uiText("Remove Hidden", "Убрать скрытые"));
+		(*box)->setToolTip(existing_hidden_tooltip);
+		connect(*box, &QCheckBox::toggled, this, [this](bool on) { drop_->setLeastSeenExisting(on ? LEAST_SEEN : 0.0f); });
+		result_layout_->addRow(*box);
+	}
 	return result_group_;
 }
 
@@ -940,23 +936,22 @@ QWidget *PhysicsDropPage::build_buttons()
 	QWidget *row = new QWidget;
 	QHBoxLayout *layout = new QHBoxLayout(row);
 	layout->setContentsMargins(0, 0, 0, 0);
+	layout->setSpacing(4);
 
 	main_button_ = new QPushButton;
 	main_button_->setCheckable(true);
-	main_button_->setMinimumHeight(36);
+	main_button_->setMinimumHeight(30);
 	// Space is for the pause: with the focus here it would press the button.
 	main_button_->setFocusPolicy(Qt::NoFocus);
 	// Green says what to press to begin; while it goes, orange, as the main buttons of the other pages.
-	main_button_->setStyleSheet(goButtonStyle() + QString::fromUtf8(
-		"QPushButton:checked { background-color: #e08a2a; }"
-		"QPushButton:checked:hover { background-color: #f09c3e; }"));
+	main_button_->setProperty("artistAction", "primary");
 	main_button_->setIcon(QIcon(QString::fromUtf8(":/images/tools/icon_play_physics.png")));
 	main_button_->setIconSize(QSize(24, 24));
 	connect(main_button_, &QPushButton::clicked, this, [this]() { press_main_button(); });
 	layout->addWidget(main_button_, 1);
 
 	jitter_button_ = new QPushButton(uiText("Shake", "Встряхнуть"));
-	jitter_button_->setMinimumHeight(36);
+	jitter_button_->setMinimumHeight(30);
 	jitter_button_->setFocusPolicy(Qt::NoFocus);
 	jitter_button_->setIcon(shake_icon());
 	jitter_button_->setIconSize(QSize(16, 16));
@@ -967,7 +962,7 @@ QWidget *PhysicsDropPage::build_buttons()
 	layout->addWidget(jitter_button_);
 
 	cancel_button_ = new QPushButton(uiText("Cancel", "Отмена"));
-	cancel_button_->setMinimumHeight(36);
+	cancel_button_->setMinimumHeight(30);
 	cancel_button_->setFocusPolicy(Qt::NoFocus);
 	cancel_button_->setIcon(QIcon(QString::fromUtf8(":/images/icon_delete_cross.png")));
 	cancel_button_->setIconSize(QSize(16, 16));
@@ -1007,13 +1002,13 @@ void PhysicsDropPage::load_settings()
 	filter_->setFilter(filter);
 
 	friction_->setValue(settings.value("friction", defaults.friction).toDouble());
+	physics_speed_->setValue(settings.value("physics_speed", defaults.physics_speed).toDouble());
 	lock_rotation_->setChecked(settings.value("lock_rotation", defaults.lock_rotation).toBool());
 	max_time_->setValue(settings.value("fall_time", defaults.max_time).toDouble());
 	show_shapes_->setChecked(settings.value("show_shapes", defaults.show_shapes).toBool());
 	dome_radius_->setValue(settings.value("dome_radius", defaults.dome_radius).toDouble());
 	show_dome_->setChecked(settings.value("show_dome", defaults.show_dome).toBool());
 	hotkeys_header_->setChecked(settings.value("hotkeys_expanded", true).toBool());
-	log_header_->setChecked(settings.value("log_expanded", false).toBool());
 
 	count_->setValue(settings.value("count", brush_defaults.count).toInt());
 	rate_->setValue(qRound(settings.value("rate", brush_defaults.rate).toDouble()));
@@ -1029,10 +1024,10 @@ void PhysicsDropPage::load_settings()
 	}
 	if (QAbstractButton *result_button = result_->button(settings.value("as_clusters", defaults.as_clusters).toBool() ? 1 : 0))
 		result_button->setChecked(true);
-	if (QAbstractButton *hidden_button = hidden_->button(qBound(0, settings.value("hidden_level", DEFAULT_HIDDEN_LEVEL).toInt(), NUM_HIDDEN_LEVELS - 1)))
-		hidden_button->setChecked(true);
-	if (QAbstractButton *drag_hidden_button = drag_hidden_->button(qBound(0, settings.value("drag_hidden_level", DEFAULT_DRAG_HIDDEN_LEVEL).toInt(), NUM_HIDDEN_LEVELS - 1)))
-		drag_hidden_button->setChecked(true);
+	hidden_->setChecked(settings.value("remove_hidden", true).toBool());
+	// What is dragged was in the world before: it goes only when asked.
+	drag_hidden_->setChecked(settings.value("drag_remove_hidden", false).toBool());
+	drop_hidden_->setChecked(settings.value("drop_remove_hidden", false).toBool());
 
 	zone_->setValue(settings.value("zone", brush_defaults.zone).toDouble());
 	max_size_->setValue(settings.value("max_size", brush_defaults.max_size).toDouble());
@@ -1062,6 +1057,9 @@ void PhysicsDropPage::load_settings()
 
 void PhysicsDropPage::save_settings() const
 {
+#ifdef ARTIST_TOOL_DEV_PAGES
+	if (!keepSettings_) return;
+#endif
 	const PhysicsDrop::Options options = read_options();
 	const PhysicsBrush::Settings brush = read_brush_settings();
 
@@ -1074,16 +1072,17 @@ void PhysicsDropPage::save_settings() const
 	settings.setValue("filter_immovable", options.filter.only_immovable);
 	settings.setValue("filter_intersection", options.filter.only_intersection);
 	settings.setValue("friction", options.friction);
+	settings.setValue("physics_speed", options.physics_speed);
 	settings.setValue("lock_rotation", options.lock_rotation);
 	settings.setValue("fall_time", options.max_time);
 	settings.setValue("show_shapes", options.show_shapes);
 	settings.setValue("dome_radius", options.dome_radius);
 	settings.setValue("show_dome", options.show_dome);
 	settings.setValue("hotkeys_expanded", hotkeys_header_->isChecked());
-	settings.setValue("log_expanded", log_header_->isChecked());
 	settings.setValue("as_clusters", options.as_clusters);
-	settings.setValue("hidden_level", qMax(0, hidden_->checkedId()));
-	settings.setValue("drag_hidden_level", qMax(0, drag_hidden_->checkedId()));
+	settings.setValue("remove_hidden", hidden_->isChecked());
+	settings.setValue("drag_remove_hidden", drag_hidden_->isChecked());
+	settings.setValue("drop_remove_hidden", drop_hidden_->isChecked());
 	settings.setValue("count", brush.count);
 	settings.setValue("rate", brush.rate);
 	settings.setValue("radius", brush.radius);
@@ -1135,14 +1134,15 @@ PhysicsDrop::Options PhysicsDropPage::read_options() const
 	options.use_own_shapes = !ignore_own_shapes_->isChecked();
 	options.filter = filter_->getFilter();
 	options.friction = float(friction_->value());
+	options.physics_speed = float(physics_speed_->value());
 	options.lock_rotation = lock_rotation_->isChecked();
 	options.max_time = max_time_->value();
 	options.show_shapes = show_shapes_->isChecked();
 	options.dome_radius = float(dome_radius_->value());
 	options.show_dome = show_dome_->isChecked();
 	options.as_clusters = result_->checkedId() == 1;
-	options.least_seen = HIDDEN_LEVELS[qBound(0, hidden_->checkedId(), NUM_HIDDEN_LEVELS - 1)];
-	options.least_seen_existing = HIDDEN_LEVELS[qBound(0, drag_hidden_->checkedId(), NUM_HIDDEN_LEVELS - 1)];
+	options.least_seen = hidden_->isChecked() ? LEAST_SEEN : 0.0f;
+	options.least_seen_existing = (page_mode() == PAGE_DROP ? drop_hidden_ : drag_hidden_)->isChecked() ? LEAST_SEEN : 0.0f;
 	return options;
 }
 
@@ -1184,7 +1184,7 @@ void PhysicsDropPage::add_selected_assets()
 	const QVector<PlaceableAsset> assets = resolveSelectedAssets();
 	if (assets.isEmpty())
 	{
-		append_log(PhysicsDrop::MSG_WARNING, uiText("Select meshes or nodes in the Asset Browser first.",
+		add_notice(PhysicsDrop::MSG_WARNING, uiText("Select meshes or nodes in the Asset Browser first.",
 			"Сначала выберите меши или ноды в Asset Browser."));
 		return;
 	}
@@ -1242,7 +1242,7 @@ void PhysicsDropPage::refresh_assets()
 					return;
 				if (!resolveSelection(guids, picked))
 				{
-					append_log(PhysicsDrop::MSG_WARNING, uiText("That can not be poured: pick a .mesh, a .node or a model.",
+					add_notice(PhysicsDrop::MSG_WARNING, uiText("That can not be poured: pick a .mesh, a .node or a model.",
 						"Это нельзя сыпать: выберите .mesh, .node или модель."));
 					return;
 				}
@@ -1252,7 +1252,7 @@ void PhysicsDropPage::refresh_assets()
 		};
 		name->on_show = [this, i]() {
 			if (i < assets_.size() && !showInAssetBrowser(assets_[i]))
-				append_log(PhysicsDrop::MSG_WARNING, uiText("The asset is not found in the project.", "Ассет не найден в проекте."));
+				add_notice(PhysicsDrop::MSG_WARNING, uiText("The asset is not found in the project.", "Ассет не найден в проекте."));
 		};
 
 		QToolButton *remove = new QToolButton;
@@ -1300,10 +1300,14 @@ void PhysicsDropPage::refresh()
 	assets_group_->setVisible(mode == PAGE_BRUSH);
 	brush_group_->setVisible(mode == PAGE_BRUSH);
 	drag_group_->setVisible(mode == PAGE_DRAG);
-	result_group_->setVisible(mode != PAGE_DROP);
 	result_layout_->setRowVisible(result_row_, mode == PAGE_BRUSH);
-	result_layout_->setRowVisible(hidden_row_, mode == PAGE_BRUSH);
-	result_layout_->setRowVisible(drag_hidden_row_, mode == PAGE_DRAG);
+	result_layout_->setRowVisible(parent_row_, mode == PAGE_BRUSH);
+	result_layout_->setRowVisible(hidden_, mode == PAGE_BRUSH);
+	result_layout_->setRowVisible(drag_hidden_, mode == PAGE_DRAG);
+	result_layout_->setRowVisible(drop_hidden_, mode == PAGE_DROP);
+	const NodePtr pile_parent = drop_->getPileParent();
+	parent_label_->setText(pile_parent ? QString::fromUtf8(pile_parent->getName()) : uiText("World root", "Корень мира"));
+	parent_clear_->setEnabled(bool(pile_parent));
 	max_time_label_->setVisible(mode == PAGE_DROP);
 	max_time_->setVisible(mode == PAGE_DROP);
 	// What can not be used now goes gray and stays where it is: hidden, it would make the buttons jump.
@@ -1473,7 +1477,6 @@ void PhysicsDropPage::press_main_button()
 	}
 
 	save_settings();
-	log_->clear();
 	notices_.clear();
 	notice_label_->setVisible(false);
 
@@ -1491,8 +1494,11 @@ void PhysicsDropPage::press_main_button()
 	refresh();
 }
 
-void PhysicsDropPage::append_log(int level, const QString &text)
+void PhysicsDropPage::add_notice(int level, const QString &text)
 {
+	if (level == PhysicsDrop::MSG_INFO)
+		return;
+
 	const char *color = nullptr;
 	switch (level)
 	{
@@ -1506,10 +1512,6 @@ void PhysicsDropPage::append_log(int level, const QString &text)
 	const QString line = color
 		? QString::fromUtf8("<span style=\"color:%1\">%2</span>").arg(color, escaped)
 		: escaped;
-	log_->appendHtml(line);
-
-	if (level == PhysicsDrop::MSG_INFO)
-		return;
 	notices_.append(line);
 	while (notices_.size() > MAX_NOTICES)
 		notices_.removeFirst();

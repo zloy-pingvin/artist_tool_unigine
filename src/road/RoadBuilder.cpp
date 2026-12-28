@@ -1,7 +1,11 @@
 #include "RoadBuilder.h"
+#include "CurveParent.h"
+#include "MeasureTool.h"
+#include "RoadCutout.h"
+#include "RoadLayer.h"
 #include "UiHelpers.h"
 #include "Localization.h"
-#include "GeneratedFiles.h"
+#include "RoadBuilderData.h"
 #include "NodeData.h"
 #include "PlaceableAsset.h"
 #include "UndoActions.h"
@@ -24,16 +28,18 @@
 
 #include <QApplication>
 #include <QCryptographicHash>
+#include <QCursor>
 #include <QDir>
-#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeyEvent>
-#include <QRegularExpression>
+#include <QMouseEvent>
+#include <QPointer>
 #include <QSet>
+#include <QWidget>
 
 #include <algorithm>
 #include <cmath>
@@ -47,55 +53,16 @@ using ::UnigineEditor::SelectorNodes;
 
 namespace ArtistTool
 {
+using namespace RoadDetail;
 
 namespace
 {
 
-// The height of the ground where there is none. Not a NaN: the fast floating point
-// options of the build may take a NaN check for always false.
-const double NO_GROUND = -1.0e300;
-bool no_ground(double height)
-{
-	return height <= NO_GROUND * 0.5;
-}
-
-const char ROOT_NODE_NAME[] = "road";
-const char MESH_NODE_NAME[] = "mesh";
-const char DEFAULT_FOLDER_NAME[] = "roads";
-
-// Names of the node data the tool keeps its state in: the settings, and what the last
-// Generate did - the files it wrote, the name and the folder they got, and what the
-// road was like then.
-const char SETTINGS_DATA[] = "artist_tool_road";
-const char FILES_DATA[] = "artist_tool_road_files";
-// The GUIDs of those files, line by line: a file moved away and another one put at its
-// path is not taken for one of them.
-const char FILE_GUIDS_DATA[] = "artist_tool_road_file_guids";
-const char BASE_NAME_DATA[] = "artist_tool_road_base";
-const char FOLDER_DATA[] = "artist_tool_road_folder";
-const char STATE_DATA[] = "artist_tool_road_state";
-// What the pieces made by the last Generate are: "mesh", "decal" or "bent:" and the
-// asset bent. Pieces of another kind are not kept by the next Generate.
-const char KIND_DATA[] = "artist_tool_road_kind";
-// The ID of the road whose files these are: a road copied by the editor (Duplicate,
-// Copy / Paste) takes the data of the original, and must not write or remove the
-// files of the original.
-const char OWNER_DATA[] = "artist_tool_road_owner";
-
-// The data of the last Generate, for the helpers of common/GeneratedFiles.
-GeneratedData road_generated_data()
-{
-	return GeneratedData{FILES_DATA, FILE_GUIDS_DATA, BASE_NAME_DATA, FOLDER_DATA, OWNER_DATA};
-}
-
-// "1" on a piece hidden while it is out of date (see setHideOutdated()).
-const char HIDDEN_DATA[] = "artist_tool_hidden";
 // The width of a point of the road, a multiplier of Width. None - 1.
-const char *const POINT_WIDTH_DATA = CURVE_WIDTH_DATA;
+constexpr char POINT_WIDTH_DATA[] = "artist_tool_width";
+
 // The roles of the meshes of a bent road in the settings.
 const char *const BEND_ROLE_KEYS[3] = {"pattern", "start", "end"};
-// The most copies a bent road may have.
-const int MAX_BEND_COPIES = 100000;
 
 RoadBendPart bend_part_from_json(const QJsonObject &item)
 {
@@ -119,6 +86,8 @@ RoadBendPart bend_part_from_json(const QJsonObject &item)
 
 // Every span of the curve is measured on a polyline of this many pieces.
 const int DENSE_SUBDIVISIONS = 64;
+// Even so each visible span includes its exact Subdivide midpoint.
+const int CURVE_DRAW_STEPS = 24;
 
 // How far above and below the curve the ground is searched for.
 const double SNAP_UP = 5.0;
@@ -130,8 +99,6 @@ const float MIN_STEP = 0.05f;
 const float MIN_ANGLE = 0.5f;
 // The most heights of the ground kept; then they are measured anew.
 const int MAX_GROUND_CACHE = 2000000;
-// Fetches from the Landscape Terrain are done in batches of this many.
-const int FETCH_BATCH = 4096;
 // A mesh decal of more triangles than this gets slow to draw; a decal road is cut
 // into pieces of at most this many.
 const int MAX_DECAL_TRIANGLES = 10000;
@@ -139,8 +106,6 @@ const double MIN_POINT_WIDTH = 0.01;
 const double MAX_POINT_WIDTH = 100.0;
 // The most quads the vertex colors are drawn with in the viewport in a frame.
 const int MAX_COLOR_VIEW_QUADS = 20000;
-// The most triangles the copies of a bent mesh may have all together.
-const int MAX_BEND_TRIANGLES = 1000000;
 
 // A ray finds the ground from above the point down, so what it finds depends on the
 // height of the point too (one level of a bridge or another); the Landscape Terrain
@@ -162,7 +127,8 @@ bool is_road_root(const NodePtr &node)
 	// A line of wires drawn as a curve has a "path" and a "mesh" too; it has the data of
 	// the Wires tool.
 	return node->findChild(CURVE_PATH_NODE_NAME) >= 0 && node->findChild(MESH_NODE_NAME) >= 0
-		&& !node->hasData("artist_tool_wire");
+		&& !node->hasData("artist_tool_wire")
+		&& (node->hasData(SETTINGS_DATA) || node->hasData(STATE_DATA) || node->hasData(OWNER_DATA));
 }
 
 // The root of the road the node is a part of.
@@ -180,7 +146,7 @@ double point_width(const NodePtr &point)
 {
 	const char *data = point->getData(POINT_WIDTH_DATA);
 	bool ok = false;
-	const double width = QByteArray(data ? data : "").toDouble(&ok);
+	const double width = QByteArray(data).toDouble(&ok);
 	return ok ? Math::clamp(width, MIN_POINT_WIDTH, MAX_POINT_WIDTH) : 1.0;
 }
 
@@ -217,16 +183,10 @@ Math::Mat4 saved_world_transform(const NodePtr &node)
 	return transform;
 }
 
-// What a road remembers of what it was generated for (see STATE_DATA).
-QByteArray state_hash(const QByteArray &state)
-{
-	return QCryptographicHash::hash(state, QCryptographicHash::Md5).toHex();
-}
-
 // The points turned as one step of the undo history: turns of the same points right after
 // one another (a value dragged in the Roll field, typed digit by digit) join it, the way
 // SetNodeDataAction::push() joins changes of data.
-class TurnPointsAction final : public ::UnigineEditor::Action
+class TurnPointsAction final : public TrackedEditorAction
 {
 public:
 	struct Entry
@@ -247,25 +207,9 @@ public:
 
 	static void push(const QVector<Entry> &entries)
 	{
-		using ::UnigineEditor::Undo;
-		// The last step pushed here, while it is the last one of the history: anything
-		// else that happens to the history ends it.
-		static std::weak_ptr<QVector<Entry>> last;
-		static QElapsedTimer last_time;
-		static bool pushing = false;
-		static QObject context;
-		static bool connected = false;
-		if (!connected)
-		{
-			connected = true;
-			QObject::connect(Undo::instance(), &Undo::activity, &context, []() {
-				if (!pushing)
-					last.reset();
-			});
-		}
-
-		const std::shared_ptr<QVector<Entry>> previous = last.lock();
-		if (previous && last_time.isValid() && last_time.elapsed() < MERGE_MILLISECONDS && previous->size() == entries.size())
+		static EditSeries<Entry> series;
+		const auto previous = series.previous();
+		if (previous && previous->size() == entries.size())
 		{
 			bool same = true;
 			for (int i = 0; i < entries.size() && same; ++i)
@@ -275,26 +219,16 @@ public:
 				for (int i = 0; i < entries.size(); ++i)
 					(*previous)[i].after = entries[i].after;
 				put(*previous, true);
-				last_time.start();
-				// The step the editor has is changed behind its back: the world is told to be
-				// modified, so that it is not taken for saved.
-				emit Undo::instance()->worldModified();
+				series.continued();
 				return;
 			}
 		}
 
 		TurnPointsAction *action = new TurnPointsAction(entries);
-		last = action->entries_;
-		pushing = true;
-		Undo::apply(action);
-		pushing = false;
-		last_time.start();
+		series.start(action, action->entries_);
 	}
 
 private:
-	// A turn that comes this soon after the previous one joins its step.
-	static const qint64 MERGE_MILLISECONDS = 1500;
-
 	static void put(const QVector<Entry> &entries, bool after)
 	{
 		// By the action of the editor, not kept as a step: it also tells the editor of the
@@ -308,8 +242,6 @@ private:
 
 	// Shared with push(), which tells by it whether the last step is still there.
 	std::shared_ptr<QVector<Entry>> entries_;
-	// Keeps the step among those of the plugin, see releaseUndoActions().
-	SetNodeDataAction counted_;
 };
 
 // The side of the road to the right of the direction it goes in, level.
@@ -326,6 +258,9 @@ Math::Vec3 level(const Math::Vec3 &v)
 RoadSettings limited(RoadSettings settings)
 {
 	settings.width = qMax(settings.width, MIN_WIDTH);
+	settings.cut_bit = qBound(0, settings.cut_bit, 31);
+	settings.cut_margin = qBound(-1000.0f, settings.cut_margin, 1000.0f);
+	settings.cut_height = qBound(0.01f, settings.cut_height, 1000.0f);
 	settings.columns = qBound(1, settings.columns, MAX_COLUMNS);
 	settings.step = qMax(settings.step, MIN_STEP);
 	settings.max_angle = qBound(MIN_ANGLE, settings.max_angle, 90.0f);
@@ -342,6 +277,7 @@ RoadSettings limited(RoadSettings settings)
 	settings.color_end_fade = qMax(settings.color_end_fade, 0.0f);
 	settings.color_green = RoadGreenMode(qBound(int(ROAD_GREEN_POINT_TO_POINT), int(settings.color_green), int(ROAD_GREEN_TO_MIDDLE)));
 	settings.color_noise_size = qMax(settings.color_noise_size, 0.0f);
+	settings.color_noise_clip = std::clamp(settings.color_noise_clip, 0.0f, 100.0f);
 	settings.bend_mesh_angle = qBound(0.0f, settings.bend_mesh_angle, 90.0f);
 	settings.bend_forward = AxisDirection(qBound(int(AXIS_X_POSITIVE), int(settings.bend_forward), int(AXIS_Z_NEGATIVE)));
 	settings.bend_up = AxisDirection(qBound(int(AXIS_X_POSITIVE), int(settings.bend_up), int(AXIS_Z_NEGATIVE)));
@@ -376,76 +312,6 @@ RoadSettings limited(RoadSettings settings)
 	settings.bend_parts = starts + patterns + ends;
 	settings.ground.look_through = true;
 	return settings;
-}
-
-// Whether the material can be put on the pieces of the kind: a decal material on
-// decals, a mesh one on meshes. The engine itself is asked, so a material made with
-// the Material Graph is told right too.
-bool material_suits(const MaterialPtr &material, Node::TYPE piece_type)
-{
-	return material && material->isNodeTypeSupported(piece_type);
-}
-
-// The materials that come with the plugin (data/plugins/zloy_pingvin/artist_tool/materials), the
-// default ones of a road: a mesh and decals.
-const char MESH_MATERIAL_GUID[] = "54149052674c7d650318282c8bb2ba36a829f9b0"; // road_mesh
-const char DECAL_MATERIAL_GUID[] = "df8fd8c561164abea8d818a3801de3904828d8e9"; // road_decal
-
-// The material of the pieces when none is picked: the one that comes with the plugin, or
-// the base one if it is gone from the project.
-MaterialPtr default_road_material(bool decal)
-{
-	const MaterialPtr material = Materials::findMaterialByFileGUID(
-		guidOf(QString::fromUtf8(decal ? DECAL_MATERIAL_GUID : MESH_MATERIAL_GUID)));
-	if (material_suits(material, decal ? Node::DECAL_MESH : Node::OBJECT_MESH_STATIC))
-		return material;
-	return Materials::findManualMaterial(decal ? "Unigine::decal_base" : "Unigine::mesh_base");
-}
-
-// The name of a material as the Asset Browser shows it: of its asset, not of the runtime
-// file (named by GUID); a material without a file, by its own name.
-QString material_name(const MaterialPtr &material)
-{
-	const QString path = material->getFileGUID().isValid()
-		? QString::fromUtf8(FileSystem::getVirtualPath(material->getFileGUID()).get()) : QString();
-	return path.isEmpty() ? QString::fromUtf8(material->getManualName()) : QFileInfo(path).completeBaseName();
-}
-
-// The pieces of a road: the mesh nodes and the decals in its "mesh" node.
-bool is_piece(const NodePtr &node)
-{
-	return node->getType() == Node::OBJECT_MESH_STATIC || node->getType() == Node::DECAL_MESH;
-}
-
-MaterialPtr material_of(const NodePtr &piece)
-{
-	if (piece->getType() == Node::DECAL_MESH)
-		return checked_ptr_cast<DecalMesh>(piece)->getMaterial();
-	if (piece->getType() == Node::OBJECT_MESH_STATIC)
-	{
-		ObjectMeshStaticPtr object = checked_ptr_cast<ObjectMeshStatic>(piece);
-		return object->getNumSurfaces() > 0 ? object->getMaterial(0) : MaterialPtr();
-	}
-	return MaterialPtr();
-}
-
-String mesh_path_of(const NodePtr &piece)
-{
-	if (piece->getType() == Node::DECAL_MESH)
-		return String(checked_ptr_cast<DecalMesh>(piece)->getMeshPath());
-	if (piece->getType() == Node::OBJECT_MESH_STATIC)
-		return String(checked_ptr_cast<ObjectMeshStatic>(piece)->getMeshPath());
-	return String();
-}
-
-void set_mesh_path(const NodePtr &piece, const String &path)
-{
-	if (mesh_path_of(piece) == path)
-		return;
-	if (piece->getType() == Node::DECAL_MESH)
-		checked_ptr_cast<DecalMesh>(piece)->setMeshPath(path.get());
-	else if (piece->getType() == Node::OBJECT_MESH_STATIC)
-		checked_ptr_cast<ObjectMeshStatic>(piece)->setMeshPath(path.get());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -819,7 +685,7 @@ void add_cut_stations(QVector<Station> &stations, double piece_length)
 // the middle of every span for a green channel that is 0 there.
 void add_color_stations(QVector<Station> &stations, const RoadSettings &settings, bool closed)
 {
-	if (!settings.vertex_colors || stations.size() < 2)
+	if (stations.size() < 2)
 		return;
 	const double length = stations.last().distance;
 	// A closed road has no ends.
@@ -1025,9 +891,24 @@ void round_edge(QVector<Math::Vec3> &edge, const QVector<Math::Vec3> &forwards, 
 
 } // namespace
 
+const CurveParent RoadBuilder::curveParent{"artist_tool_road_parent",find_road_root};
+
 RoadBuilder::RoadBuilder(QObject *parent)
 	: QObject(parent)
 {
+	editor_.setSelectNewPoints(true);
+	editor_.on_subdivide = [this](const NodePtr &a, const NodePtr &b, const NodePtr &point) {
+		if (a->hasData(POINT_WIDTH_DATA) || b->hasData(POINT_WIDTH_DATA))
+		{
+			const double width = (point_width(a) + point_width(b)) * 0.5;
+			point->setData(POINT_WIDTH_DATA, QByteArray::number(width, 'g', 6).constData());
+		}
+		if (QByteArray(a->getData(POINT_TERRAIN_DATA)).isEmpty()
+			&& QByteArray(b->getData(POINT_TERRAIN_DATA)).isEmpty()) return;
+		const auto mid = RoadSmoothing::blend(point_smoothing(a, settings_.smoothing),
+			point_smoothing(b, settings_.smoothing), 0.5);
+		point->setData(POINT_TERRAIN_DATA, smoothing_data(mid).constData());
+	};
 	editor_.on_changed = [this]() { notify_changed(); };
 	editor_.on_message = [this](int level, const QString &text) { report(level, text); };
 }
@@ -1050,6 +931,7 @@ void RoadBuilder::shutdown()
 	// a step of the undo history, and the plugin resets the history right after it has
 	// shut down - a step pushed while it shuts down crashes the editor.
 	discard_if_empty_ = false;
+	editor_.cancelDrag();
 	setActive(false);
 }
 
@@ -1065,12 +947,16 @@ void RoadBuilder::setActive(bool active)
 		// The road is drawn with the Visualizer, once per frame.
 		requestVisualizer();
 		Engine::get()->getEventEndWorldUpdate().connect(connections_, this, &RoadBuilder::update);
+		// Limit the mask override to the draw, outside editor commands and saves.
+		// Never change render properties in a rendering callback.
+		Engine::get()->getEventEndUpdate().connect(connections_, this, &RoadBuilder::update_hidden_pieces);
+		Engine::get()->getEventBeginWorldSwap().connect(connections_, [this]() { hidden_pieces_.restore(); });
 		// The meshes to bend are read again when an asset they are made of is saved,
 		// reimported, moved or removed.
 		AssetManager::getEventAssetChanged().connect(connections_, [this](const char *path) { bend_asset_changed(path); });
 		AssetManager::getEventAssetRemoved().connect(connections_, [this](const char *path) { bend_asset_changed(path); });
 		AssetManager::getEventAssetMoved().connect(connections_, [this](const char *from, const char *) { bend_asset_changed(from); });
-		// Hidden pieces are saved shown; they are hidden again on the next frame.
+		// Recover pieces left hidden by older versions, including copied roads.
 		World::getEventPreWorldSave().connect(connections_, [this](const char *) {
 			show_hidden_pieces();
 			// Also the pieces of roads the tool does not know now: a copy made while they
@@ -1101,6 +987,7 @@ void RoadBuilder::setActive(bool active)
 		updateFromSelection();
 	} else
 	{
+		capture_release_ = false;
 		setAddingPoints(false);
 		editor_.reset();
 		remove_preview();
@@ -1127,7 +1014,7 @@ void RoadBuilder::updateFromSelection()
 	notify_changed();
 }
 
-void RoadBuilder::set_road(const NodePtr &root)
+void RoadBuilder::set_road(const NodePtr &root, bool build_preview)
 {
 	if (hasRoad() && root_->getID() == root->getID())
 		return;
@@ -1136,12 +1023,13 @@ void RoadBuilder::set_road(const NodePtr &root)
 	show_hidden_pieces();
 	root_ = root;
 	editor_.setRoot(root_);
+	show_hidden_pieces();
 	// The heights were measured with the other road looked through.
 	ground_cache_.clear();
 	load_settings();
 	editor_.setClosed(settings_.closed);
 	grid_state_.clear();
-	rebuild_grid();
+	if (build_preview) rebuild_grid();
 }
 
 QVector<RoadInfo> RoadBuilder::findRoads() const
@@ -1184,6 +1072,16 @@ bool RoadBuilder::selectRoad(int root_id)
 	report(MSG_INFO, QString());
 	notify_changed();
 	return true;
+}
+
+Vector<NodePtr> RoadBuilder::focusNodes() const
+{
+	Vector<NodePtr> points;
+	const auto path = editor_.getPathNode();
+	if (hasRoad() && isNodeAlive(path))
+		for (int i = 0; i < path->getNumChildren(); ++i)
+			points.append(path->getChild(i));
+	return points;
 }
 
 bool RoadBuilder::getSelectedPointsRoll(double &roll) const
@@ -1313,25 +1211,6 @@ NodePtr RoadBuilder::mesh_node() const
 	return root_ && !root_.isDeleted() ? findChildNode(root_, MESH_NODE_NAME) : NodePtr();
 }
 
-bool RoadBuilder::setParentNode(const NodePtr &node)
-{
-	if (node && find_road_root(node))
-	{
-		report(MSG_WARNING, uiText("A part of a road can not be the parent of roads: select another node.",
-			"Часть дороги не может быть родителем дорог: выделите другую ноду."));
-		return false;
-	}
-	parent_ = node;
-	report(MSG_INFO, QString());
-	notify_changed();
-	return true;
-}
-
-NodePtr RoadBuilder::getParentNode() const
-{
-	return isNodeAlive(parent_) ? parent_ : NodePtr();
-}
-
 QString RoadBuilder::unique_road_name(const QString &base) const
 {
 	QSet<QString> names;
@@ -1394,7 +1273,7 @@ bool RoadBuilder::cloneRoad()
 	mesh->setName(MESH_NODE_NAME);
 	mesh->setWorldParent(root);
 	// Into the parent of the new roads, or next to the road.
-	if (const NodePtr parent = getParentNode() ? getParentNode() : source->getParent())
+	if (const NodePtr parent = curveParent.node(source->getParent()))
 		root->setWorldParent(parent);
 	root->setShowInEditorEnabledRecursive(true);
 	root->setSaveToWorldEnabledRecursive(true);
@@ -1418,6 +1297,15 @@ bool RoadBuilder::removeRoadCurve()
 		return false;
 	show_hidden_pieces();
 
+	RoadCutout cut;
+#ifdef ARTIST_TOOL_DEV_PAGES
+	cut.fixture = cutout_fixture_;
+#endif
+	if (!cut.prepare(root_))
+	{
+		report(MSG_ERROR, cut.error);
+		return false;
+	}
 	// The pieces go to a node of the name of the road, where the road was; the road
 	// itself with its curve is removed. One undo step.
 	const NodePtr root = root_;
@@ -1427,21 +1315,29 @@ bool RoadBuilder::removeRoadCurve()
 		pieces.append(holder->getChild(i));
 
 	using namespace ::UnigineEditor;
-	Undo::begin();
-	if (!pieces.empty())
+	RoadLayer::Plan layer;
+	NodeDummyPtr group;
+	if (!pieces.empty()) group = NodeDummy::create();
+	if (!layer.prepare(root, nullptr, {}, {}, 0, group))
 	{
-		NodeDummyPtr group = NodeDummy::create();
+		if (group) group.deleteLater();
+		report(MSG_ERROR, layer.error);
+		return false;
+	}
+	if (group)
+	{
 		group->setName(root->getName());
 		if (const NodePtr parent = root->getParent())
 			group->setWorldParent(parent);
 		group->setWorldTransform(root->getWorldTransform());
 		group->setShowInEditorEnabled(true);
 		group->setSaveToWorldEnabled(true);
-		Undo::apply(new CreateNodesAction(group));
-		Undo::apply(new ReparentNodesAction(pieces, group));
+		cut.geometry.add(new CreateNodesAction(group));
+		cut.geometry.add(moveCurveOutput(pieces, group));
 	}
-	Undo::apply(new RemoveNodesAction(root));
-	Undo::commit();
+	layer.apply(cut);
+	cut.geometry.add(new RemoveNodesAction(root));
+	if (!cut.commit()) { report(MSG_ERROR, cut.error); return false; }
 
 	forget_removed_road(root);
 	report(MSG_INFO, pieces.empty() ? uiText("The road is removed; it had no mesh.", "Дорога удалена; меша у неё не было.")
@@ -1463,8 +1359,21 @@ bool RoadBuilder::removeRoad(bool files)
 	// Only the files of this road: a copy made by the editor has the list of the
 	// original.
 	// Only its own files, and not those something else in the world still has as its mesh.
-	const QStringList generated = files ? ownGeneratedFiles(root, road_generated_data()) : QStringList();
-	::UnigineEditor::Undo::apply(new ::UnigineEditor::RemoveNodesAction(root));
+	const QStringList generated = files ? ownGeneratedFiles(root, ROAD_GENERATED_DATA) : QStringList();
+	RoadCutout cut;
+#ifdef ARTIST_TOOL_DEV_PAGES
+	cut.fixture = cutout_fixture_;
+#endif
+	if (!cut.prepare(root))
+	{
+		report(MSG_ERROR, cut.error);
+		return false;
+	}
+	RoadLayer::Plan layer;
+	if (!layer.prepare(root)) { report(MSG_ERROR, layer.error); return false; }
+	layer.apply(cut);
+	cut.geometry.add(new ::UnigineEditor::RemoveNodesAction(root));
+	if (!cut.commit()) { report(MSG_ERROR, cut.error); return false; }
 	forget_removed_road(root);
 
 	int removed = 0;
@@ -1483,6 +1392,9 @@ bool RoadBuilder::removeRoad(bool files)
 
 void RoadBuilder::createRoad(const RoadSettings &start_settings)
 {
+	// An old road displays Off for compatibility. Only inherit an explicit
+	// mode when starting a new road from it.
+	const bool legacy = hasRoad() && !QJsonDocument::fromJson(saved_settings_).object().contains("terrain_mode");
 	setAddingPoints(false);
 
 	// A name no other road has, so that the files of the roads do not mix.
@@ -1496,19 +1408,19 @@ void RoadBuilder::createRoad(const RoadSettings &start_settings)
 	NodeDummyPtr mesh = NodeDummy::create();
 	mesh->setName(MESH_NODE_NAME);
 	mesh->setWorldParent(root);
-	if (const NodePtr parent = getParentNode())
+	if (const NodePtr parent = curveParent.node())
 		root->setWorldParent(parent);
 
 	root->setShowInEditorEnabledRecursive(true);
 	root->setSaveToWorldEnabledRecursive(true);
 	::UnigineEditor::Undo::apply(new ::UnigineEditor::CreateNodesAction(root));
 
-	// The new road starts with the settings it is given, in its own folder. They are a
-	// part of making it, not a step of their own.
+	// Keep the full starting settings, including the preset's output folder.
+	// Generate chooses a unique file name for the new road in that folder.
 	root_ = root;
 	settings_ = limited(start_settings);
-	settings_.material.clear();
-	settings_.folder.clear();
+	surface_signature_.clear();
+	if (legacy) settings_.terrain_mode = TerrainMode::Auto;
 	editor_.setRoot(root_);
 	editor_.setClosed(settings_.closed);
 	editor_.setSurfaceFilter(settings_.ground);
@@ -1526,6 +1438,7 @@ void RoadBuilder::createRoad(const RoadSettings &start_settings)
 
 void RoadBuilder::setAddingPoints(bool adding)
 {
+	setProfileCapture(-1);
 	if (adding && !hasRoad())
 	{
 		report(MSG_WARNING, uiText("Create a road or select an existing one first.", "Сначала создайте дорогу или выделите существующую."));
@@ -1558,31 +1471,45 @@ void RoadBuilder::setAddingPoints(bool adding)
 	notify_changed();
 }
 
-void RoadBuilder::setSettings(const RoadSettings &new_settings)
+void RoadBuilder::setSettings(const RoadSettings &new_settings, bool merge)
 {
 	// Made into something else with the default length of the pieces: the default of
 	// the new output.
 	RoadSettings settings = new_settings;
 	if (settings.output != settings_.output && settings.piece_length == defaultPieceLength(settings_.output))
 		settings.piece_length = defaultPieceLength(settings.output);
+	update_settings(limited(settings));
+	if (hasRoad())
+		save_settings(true,merge);
+	notify_changed();
+}
+
+void RoadSettings::resolveTerrainLayer()
+{
+	if (output == ROAD_OUTPUT_TERRAIN && terrain_layer.isEmpty() && !new_terrain_layer)
+		terrain_layer = RoadLayer::worldDefault();
+}
+
+void RoadBuilder::update_settings(const RoadSettings &settings, SetPiecesAction *pieces)
+{
+	setProfileCapture(-1);
 	const SurfaceFilter old_ground = settings_.ground;
 	const bool decal_changed = settings.decal_depth != settings_.decal_depth
 		|| settings.decal_visible_distance != settings_.decal_visible_distance
 		|| settings.decal_fade_distance != settings_.decal_fade_distance;
-	settings_ = limited(settings);
+	settings_ = settings;
+	settings_.resolveTerrainLayer();
+	surface_signature_.clear();
+	terrain_filter_dirty_ = true;
 	// The decals that are there get them at once: no Generate is needed.
 	if (decal_changed && hasRoad())
-		apply_decal_settings();
+		apply_decal_settings(pieces);
 	editor_.setClosed(settings_.closed);
 	editor_.setSurfaceFilter(settings_.ground);
 	// Other surfaces to lie on: the heights found so far are not those.
 	if (old_ground.surface_types != settings_.ground.surface_types || old_ground.only_immovable != settings_.ground.only_immovable
 		|| old_ground.only_intersection != settings_.ground.only_intersection)
 		ground_cache_.clear();
-
-	if (hasRoad())
-		save_settings();
-	notify_changed();
 }
 
 void RoadBuilder::resetSettings()
@@ -1591,6 +1518,8 @@ void RoadBuilder::resetSettings()
 	settings.closed = settings_.closed;
 	settings.material = settings_.material;
 	settings.folder = settings_.folder;
+	settings.terrain_layer = settings_.terrain_layer;
+	settings.new_terrain_layer = settings_.new_terrain_layer;
 	// What the road is made into and of, too.
 	settings.output = settings_.output;
 	settings.piece_length = defaultPieceLength(settings.output);
@@ -1606,16 +1535,10 @@ void RoadBuilder::resetSettings()
 ////////////////////////////////////////////////////////////////////////////////
 // Settings, kept in the data of the root node as JSON.
 ////////////////////////////////////////////////////////////////////////////////
-void RoadBuilder::load_settings()
+namespace
 {
-	const char *data = root_->getData(SETTINGS_DATA);
-	saved_settings_ = QByteArray(data ? data : "");
-	++settings_revision_;
-	const QJsonObject json = QJsonDocument::fromJson(saved_settings_).object();
-	// A road the tool sees for the first time keeps what is on the page.
-	if (json.isEmpty())
-		return;
-
+RoadSettings settings_from_json(const QJsonObject &json)
+{
 	const RoadSettings defaults;
 	RoadSettings settings;
 	settings.width = float(json.value("width").toDouble(defaults.width));
@@ -1623,13 +1546,23 @@ void RoadBuilder::load_settings()
 	settings.step = float(json.value("step").toDouble(defaults.step));
 	settings.max_angle = float(json.value("max_angle").toDouble(defaults.max_angle));
 	settings.closed = json.value("closed").toBool(defaults.closed);
+	settings.terrain_mode = TerrainMode(std::clamp(json.value("terrain_mode").toInt(0), 0, int(TerrainMode::Full)));
+	settings.terrain_layer = json.value("terrain_layer").toString();
+	settings.new_terrain_layer = settings.terrain_layer.isEmpty() && json.value("new_terrain_layer").toBool();
+	settings.smoothing = RoadSmoothing::read(json.value("smoothing").toObject());
+	settings.surface = RoadSurface::read(json.value("surface").toObject());
+	settings.cut_height = json.value("cut_height").toDouble(defaults.cut_height);
+	settings.cut_margin = json.value("cut_margin").toDouble(defaults.cut_margin);
+	settings.cut_bit = json.value("cut_bit").toInt(defaults.cut_bit);
+	settings.cut_clutter = json.value("cut_clutter").toBool(defaults.cut_clutter);
+	settings.cut_clusters = json.value("cut_clusters").toBool(defaults.cut_clusters);
 	settings.snap_to_ground = json.value("snap_to_ground").toBool(defaults.snap_to_ground);
 	settings.ground_offset = float(json.value("ground_offset").toDouble(defaults.ground_offset));
 	settings.uv_length = float(json.value("uv_length").toDouble(defaults.uv_length));
 	settings.uv_width = float(json.value("uv_width").toDouble(defaults.uv_width));
 	settings.uv_rotation = float(json.value("uv_rotation").toDouble(defaults.uv_rotation));
 	settings.piece_length = float(json.value("piece_length").toDouble(defaults.piece_length));
-	settings.output = RoadOutput(qBound(int(ROAD_OUTPUT_MESH), json.value("output").toInt(defaults.output), int(ROAD_OUTPUT_BENT)));
+	settings.output = RoadOutput(qBound(int(ROAD_OUTPUT_MESH), json.value("output").toInt(defaults.output), int(ROAD_OUTPUT_TERRAIN)));
 	settings.bend_forward = AxisDirection(json.value("bend_forward").toInt(json.value("bend_axis").toInt(defaults.bend_forward)));
 	settings.bend_up = AxisDirection(json.value("bend_up").toInt(defaults.bend_up));
 	settings.bend_merge_materials = json.value("bend_merge_materials").toBool(defaults.bend_merge_materials);
@@ -1674,44 +1607,48 @@ void RoadBuilder::load_settings()
 	settings.color_end_fade = float(json.value("color_end_fade").toDouble(defaults.color_end_fade));
 	settings.color_green = RoadGreenMode(json.value("color_green").toInt(defaults.color_green));
 	settings.color_noise_size = float(json.value("color_noise_size").toDouble(defaults.color_noise_size));
+	settings.color_noise_clip = float(json.value("color_noise_clip").toDouble(defaults.color_noise_clip));
 	settings.material = json.value("material").toString();
 	settings.folder = json.value("folder").toString();
 
-	// The same limits as for the values set from the page: a damaged record must not
-	// make a grid of millions of rows. Another ground to lie on (an undo of Lay On):
-	// the heights found so far are not those.
-	const SurfaceFilter old_ground = settings_.ground;
-	settings_ = limited(settings);
-	if (old_ground.surface_types != settings_.ground.surface_types || old_ground.only_immovable != settings_.ground.only_immovable
-		|| old_ground.only_intersection != settings_.ground.only_intersection)
-		ground_cache_.clear();
-	editor_.setSurfaceFilter(settings_.ground);
+	return limited(settings);
 }
 
-void RoadBuilder::save_settings(bool undoable, bool merge)
-{
-	if (!root_ || root_.isDeleted())
-		return;
+} // namespace
 
+QJsonObject RoadDetail::settings_to_json(const RoadSettings &settings)
+{
 	QJsonObject json;
-	json.insert("width", double(settings_.width));
-	json.insert("columns", settings_.columns);
-	json.insert("step", double(settings_.step));
-	json.insert("max_angle", double(settings_.max_angle));
-	json.insert("closed", settings_.closed);
-	json.insert("snap_to_ground", settings_.snap_to_ground);
-	json.insert("ground_offset", double(settings_.ground_offset));
-	json.insert("uv_length", double(settings_.uv_length));
-	json.insert("uv_width", double(settings_.uv_width));
-	json.insert("uv_rotation", double(settings_.uv_rotation));
-	json.insert("piece_length", double(settings_.piece_length));
-	json.insert("output", int(settings_.output));
-	json.insert("bend_merge_materials", settings_.bend_merge_materials);
-	json.insert("bend_mesh_angle", double(settings_.bend_mesh_angle));
-	json.insert("bend_forward", int(settings_.bend_forward));
-	json.insert("bend_up", int(settings_.bend_up));
+	json.insert("width", double(settings.width));
+	json.insert("columns", settings.columns);
+	json.insert("step", double(settings.step));
+	json.insert("max_angle", double(settings.max_angle));
+	json.insert("closed", settings.closed);
+	json.insert("terrain_mode", int(settings.terrain_mode));
+	if (!settings.terrain_layer.isEmpty()) json.insert("terrain_layer", settings.terrain_layer);
+	else if (settings.new_terrain_layer) json.insert("new_terrain_layer", true);
+	json.insert("smoothing", settings.smoothing.json());
+	if (settings.surface.enabled || settings.surface.green != 100 || settings.surface.blue != 100
+		|| settings.surface.curves != RoadSurface{}.curves)
+		json.insert("surface", settings.surface.json());
+	json.insert("cut_height", settings.cut_height);
+	json.insert("cut_margin", settings.cut_margin);
+	json.insert("cut_bit", settings.cut_bit);
+	json.insert("cut_clutter", settings.cut_clutter);
+	json.insert("cut_clusters", settings.cut_clusters);
+	json.insert("snap_to_ground", settings.snap_to_ground);
+	json.insert("ground_offset", double(settings.ground_offset));
+	json.insert("uv_length", double(settings.uv_length));
+	json.insert("uv_width", double(settings.uv_width));
+	json.insert("uv_rotation", double(settings.uv_rotation));
+	json.insert("piece_length", double(settings.piece_length));
+	json.insert("output", int(settings.output));
+	json.insert("bend_merge_materials", settings.bend_merge_materials);
+	json.insert("bend_mesh_angle", double(settings.bend_mesh_angle));
+	json.insert("bend_forward", int(settings.bend_forward));
+	json.insert("bend_up", int(settings.bend_up));
 	QJsonArray parts;
-	for (const RoadBendPart &part : settings_.bend_parts)
+	for (const RoadBendPart &part : settings.bend_parts)
 	{
 		QJsonObject item;
 		item.insert("source", part.source);
@@ -1727,50 +1664,149 @@ void RoadBuilder::save_settings(bool undoable, bool merge)
 		parts.append(item);
 	}
 	json.insert("bend_parts", parts);
-	json.insert("decal_depth", double(settings_.decal_depth));
-	json.insert("decal_lift", double(settings_.decal_lift));
-	json.insert("decal_visible_distance", double(settings_.decal_visible_distance));
-	json.insert("decal_fade_distance", double(settings_.decal_fade_distance));
-	json.insert("ground_types", settings_.ground.surface_types);
-	json.insert("ground_immovable", settings_.ground.only_immovable);
-	json.insert("ground_intersection", settings_.ground.only_intersection);
-	json.insert("inner_round", double(settings_.inner_round));
-	json.insert("roll", double(settings_.roll));
-	json.insert("side_offset", double(settings_.side_offset));
-	json.insert("vertex_colors", settings_.vertex_colors);
-	json.insert("color_edge", double(settings_.color_edge));
-	json.insert("color_start_fade", double(settings_.color_start_fade));
-	json.insert("color_end_fade", double(settings_.color_end_fade));
-	json.insert("color_green", int(settings_.color_green));
-	json.insert("color_noise_size", double(settings_.color_noise_size));
-	json.insert("material", settings_.material);
-	json.insert("folder", settings_.folder);
-	// Which settings change: changes of the same ones made one right after another (a
-	// value dragged in a field) are one step of the undo history, of other ones not.
-	const QJsonObject previous = QJsonDocument::fromJson(saved_settings_).object();
-	QStringList changed;
-	for (auto it = json.constBegin(); it != json.constEnd(); ++it)
-	{
-		if (previous.value(it.key()) != it.value())
-			changed.append(it.key());
-	}
-	changed.sort();
+	json.insert("decal_depth", double(settings.decal_depth));
+	json.insert("decal_lift", double(settings.decal_lift));
+	json.insert("decal_visible_distance", double(settings.decal_visible_distance));
+	json.insert("decal_fade_distance", double(settings.decal_fade_distance));
+	json.insert("ground_types", settings.ground.surface_types);
+	json.insert("ground_immovable", settings.ground.only_immovable);
+	json.insert("ground_intersection", settings.ground.only_intersection);
+	json.insert("inner_round", double(settings.inner_round));
+	json.insert("roll", double(settings.roll));
+	json.insert("side_offset", double(settings.side_offset));
+	json.insert("vertex_colors", settings.vertex_colors);
+	json.insert("color_edge", double(settings.color_edge));
+	json.insert("color_start_fade", double(settings.color_start_fade));
+	json.insert("color_end_fade", double(settings.color_end_fade));
+	json.insert("color_green", int(settings.color_green));
+	json.insert("color_noise_size", double(settings.color_noise_size));
+	if (settings.color_noise_clip > 0) json.insert("color_noise_clip", double(settings.color_noise_clip));
+	json.insert("material", settings.material);
+	json.insert("folder", settings.folder);
+	return json;
+}
 
-	saved_settings_ = QJsonDocument(json).toJson(QJsonDocument::Compact);
-	if (undoable)
+QJsonObject RoadSettings::presetJson() const
+{
+	auto json = settings_to_json(*this);
+	json.remove("terrain_layer");
+	json.remove("new_terrain_layer");
+	json.remove("closed");
+	return json;
+}
+
+QJsonObject RoadBuilder::presetSettings() const
+{
+	auto json = settings_.presetJson();
+	// An artist may have changed the material on the generated pieces.
+	// Use the one shown in the Material field, even when the saved GUID differs.
+	if (settings_.output == ROAD_OUTPUT_BENT)
+		json.insert("material", QString());
+	else if (hasRoad())
 	{
-		SetNodeDataAction *action = new SetNodeDataAction;
-		action->setMergeKey(changed.join(QLatin1Char(',')));
-		action->set(root_, SETTINGS_DATA, saved_settings_);
-		SetNodeDataAction::push(action, merge);
-	} else
-		root_->setData(SETTINGS_DATA, saved_settings_.constData());
+		const bool decal = isDecalOutput(settings_.output);
+		const MaterialPtr material = piece_material(decal ? Node::DECAL_MESH : Node::OBJECT_MESH_STATIC);
+		if (material)
+		{
+			const auto file = material->getFileGUID();
+			const auto fallback = default_road_material(decal);
+			if (fallback && material->getGUID() == fallback->getGUID())
+			{
+				// Keep a missing reference visible instead of silently baking the fallback.
+				if (!settings_.material.isEmpty() && Materials::findMaterialByFileGUID(guidOf(settings_.material)))
+					json.insert("material", QString());
+			} else if (file.isValid())
+				json.insert("material", QString::fromUtf8(file.makeString().get()));
+		}
+	}
+	return json;
+}
+
+QString RoadBuilder::applyPreset(const QJsonObject &preset)
+{
+	RoadSettings settings = settings_from_json(preset);
+	if (settings.presetJson() != preset)
+		return uiText("Invalid or incompatible road preset.", "Повреждённый или несовместимый пресет дороги.");
+	// Folder is relative to data. Empty means the world default, "." means data itself.
+	const QString &folder = settings.folder;
+	if (!folder.isEmpty() && (QDir::isAbsolutePath(folder) || folder.contains(':') || folder.contains('\\')
+		|| folder == ".." || folder.startsWith("../") || QDir::cleanPath(folder) != folder))
+		return uiText("The preset folder must be inside the project's data folder.",
+			"Папка пресета должна находиться внутри папки data проекта.");
+	settings.closed = settings_.closed;
+	settings.terrain_layer = settings_.terrain_layer;
+	settings.new_terrain_layer = settings_.new_terrain_layer;
+	MaterialPtr material;
+	if (settings.output != ROAD_OUTPUT_BENT)
+	{
+		const bool decal = isDecalOutput(settings.output);
+		material = settings.material.isEmpty() ? default_road_material(decal)
+			: Materials::findMaterialByFileGUID(guidOf(settings.material));
+		if (!material_suits(material, decal ? Node::DECAL_MESH : Node::OBJECT_MESH_STATIC))
+			return uiText("The preset material is missing or incompatible. No changes were made.",
+				"Материал пресета не найден или несовместим. Настройки не изменены.");
+	}
+
+	const bool active = hasRoad();
+	if (active) ::UnigineEditor::Undo::begin();
+	// Presets already have a piece length for their output type. Do not
+	// run the heuristic for switching the output with the Mesh/Decal buttons.
+	// The page may be closed or show another road when Undo runs.
+	auto pieces = std::make_unique<SetPiecesAction>();
+	update_settings(settings, pieces.get());
+	if (!pieces->isEmpty()) ::UnigineEditor::Undo::apply(pieces.release());
+	++settings_revision_;
+	preview_dirty_ = true;
+	if (active)
+	{
+		save_settings(true, false);
+		if (material) apply_material(material);
+		::UnigineEditor::Undo::commit();
+	}
+	report(MSG_INFO, QString());
+	notify_changed();
+	return {};
+}
+
+void RoadBuilder::load_settings()
+{
+	surface_signature_.clear();
+	setProfileCapture(-1);
+	terrain_filter_dirty_ = true;
+	const char *data = root_->getData(SETTINGS_DATA);
+	saved_settings_ = QByteArray(data ? data : "");
+	++settings_revision_;
+	const QJsonObject json = QJsonDocument::fromJson(saved_settings_).object();
+	damaged_settings_ = json.isEmpty() && !saved_settings_.isEmpty();
+	if (damaged_settings_)
+		report(MSG_WARNING, uiText("Damaged road settings. Restore the record or choose a preset.",
+			"Настройки дороги повреждены. Восстановите данные или выберите пресет."));
+
+	// The same limits as for the values set from the page: a damaged record must not
+	// make a grid of millions of rows. Another ground to lie on (an undo of Lay On):
+	// the heights found so far are not those.
+	const SurfaceFilter old_ground = settings_.ground;
+	settings_ = settings_from_json(json);
+	settings_.resolveTerrainLayer();
+	if (old_ground.surface_types != settings_.ground.surface_types || old_ground.only_immovable != settings_.ground.only_immovable
+		|| old_ground.only_intersection != settings_.ground.only_intersection)
+		ground_cache_.clear();
+	editor_.setSurfaceFilter(settings_.ground);
+}
+
+void RoadBuilder::save_settings(bool undoable, bool merge)
+{
+	if (!root_ || root_.isDeleted())
+		return;
+
+	damaged_settings_ = false;
+	SetNodeDataAction::saveSettings(root_, SETTINGS_DATA, settings_to_json(settings_), saved_settings_, undoable, merge);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 // The grid.
 ////////////////////////////////////////////////////////////////////////////////
-QByteArray RoadBuilder::snapshot(bool as_saved) const
+QByteArray RoadBuilder::snapshot(bool as_saved, QByteArray *filter) const
 {
 	QByteArray state;
 	const NodePtr path = editor_.getPathNode();
@@ -1783,6 +1819,14 @@ QByteArray RoadBuilder::snapshot(bool as_saved) const
 	putBytes(state, double(settings_.step));
 	putBytes(state, double(settings_.max_angle));
 	putBytes(state, double(settings_.closed));
+	if (settings_.cut_clusters || settings_.cut_clutter)
+	{
+		putBytes(state, double(settings_.cut_clusters));
+		putBytes(state, double(settings_.cut_clutter));
+		putBytes(state, double(settings_.cut_bit));
+		putBytes(state, double(settings_.cut_margin));
+		putBytes(state, double(settings_.cut_height));
+	}
 	putBytes(state, double(settings_.snap_to_ground));
 	putBytes(state, double(settings_.ground_offset));
 	putBytes(state, double(settings_.uv_length));
@@ -1790,6 +1834,40 @@ QByteArray RoadBuilder::snapshot(bool as_saved) const
 	putBytes(state, double(settings_.uv_rotation));
 	putBytes(state, double(settings_.piece_length));
 	putBytes(state, double(settings_.output));
+	if (filter)
+	{
+		// Changing layers changes the source heights. A filter edit only
+		// changes how those heights are used.
+		state.append(settings_.terrain_layer.toUtf8()).append('|');
+		filter->clear();
+	}
+	if (settings_.output == ROAD_OUTPUT_TERRAIN || (filter && view_ == ROAD_VIEW_TERRAIN))
+	{
+		auto &target = filter ? *filter : state;
+		putBytes(target, double(settings_.terrain_mode));
+		if (settings_.usesSurfaceProfile())
+		{
+			const bool fade = settings_.color_edge > 0 || (!settings_.closed
+				&& (settings_.color_start_fade > 0 || settings_.color_end_fade > 0));
+			if (surface_signature_.isEmpty())
+				surface_signature_ = QJsonDocument(settings_.surface.json()).toJson(QJsonDocument::Compact);
+			target.append(fade ? "bezier-r:" : "bezier:").append(surface_signature_);
+		}
+		if (!filter) target.append(settings_.terrain_layer.toUtf8()).append('|');
+		const auto defaults = smoothing_data(settings_.smoothing);
+		target.append(defaults);
+		for (int i = 0; i < path->getNumChildren(); ++i)
+		{
+			target.append('|');
+			const auto point = path->getChild(i);
+			const char *data = point->getData(POINT_TERRAIN_DATA);
+			if (filter)
+			{
+				if (data) target.append(data);
+			} else
+				target.append(data && *data ? smoothing_data(point_smoothing(point, settings_.smoothing)) : defaults);
+		}
+	}
 	putBytes(state, double(settings_.decal_lift));
 	putBytes(state, double(settings_.ground.surface_types));
 	putBytes(state, double(settings_.ground.only_immovable));
@@ -1797,14 +1875,17 @@ QByteArray RoadBuilder::snapshot(bool as_saved) const
 	putBytes(state, double(settings_.inner_round));
 	putBytes(state, double(settings_.roll));
 	putBytes(state, double(settings_.side_offset));
-	// The vertex colors only when they are on: a road made before them is not outdated.
-	if (settings_.vertex_colors && settings_.output != ROAD_OUTPUT_BENT)
+	// Keep the old signature for roads that already wrote colors. Profile-only
+	// roads now depend on the same sampling settings, but export white vertices.
+	if (settings_.usesColorMasks())
 	{
+		if (!settings_.vertex_colors) state.append("profile-masks");
 		putBytes(state, double(settings_.color_edge));
 		putBytes(state, double(settings_.color_start_fade));
 		putBytes(state, double(settings_.color_end_fade));
 		putBytes(state, double(settings_.color_green));
 		putBytes(state, double(settings_.color_noise_size));
+		if (settings_.color_noise_clip > 0) putBytes(state, double(settings_.color_noise_clip));
 	}
 	if (settings_.output == ROAD_OUTPUT_BENT)
 	{
@@ -1853,6 +1934,55 @@ void RoadBuilder::refreshGround()
 	notify_changed();
 }
 
+void RoadBuilder::setView(RoadView view)
+{
+	if (view_ == view) return;
+	view_ = view;
+	// Keep the last measured numbers in Result when leaving the overlay.
+	if (view != ROAD_VIEW_TERRAIN && settings_.output == ROAD_OUTPUT_TERRAIN)
+	{
+		preview_dirty_ = true;
+		return;
+	}
+	terrain_ = {};
+	visible_terrain_ = {};
+	terrain_dirty_ = true;
+	terrain_error_.clear();
+	preview_dirty_ = true;
+}
+
+void RoadBuilder::prepare_terrain()
+{
+	const auto path = editor_.getPathNode();
+	terrain_ = {};
+	visible_terrain_ = {};
+	terrain_error_.clear();
+	terrain_dirty_ = false;
+	terrain_filter_dirty_ = true;
+	if (!Landscape::getActiveTerrain())
+		terrain_error_ = uiText("No active Landscape Terrain.", "Нет активного Landscape Terrain.");
+	else if (settings_.output == ROAD_OUTPUT_BENT && bend_.isEmpty())
+		terrain_error_ = uiText("Choose a valid bent mesh first.", "Сначала выберите меш для изгиба.");
+	else
+	{
+		const auto points = editor_.getPoints();
+		auto m = measure(points);
+		offset_measured(m, double(settings_.side_offset), points.closed);
+		QVector<double> left, right, roll;
+		const bool bent = settings_.output == ROAD_OUTPUT_BENT;
+		for (int i = 0; i < points.count(); ++i)
+		{
+			const double scale = point_width(path->getChild(i));
+			left.append(scale * (bent ? bend_.left_extent : settings_.width * 0.5));
+			right.append(scale * (bent ? bend_.right_extent : settings_.width * 0.5));
+			roll.append(points.rolls[i] + settings_.roll);
+		}
+		terrain_.prepare(m.samples, m.point_samples, left, right, roll, points.off_ground, points.closed);
+		if (terrain_.rows.isEmpty())
+			terrain_error_ = uiText("The road has no horizontal length.", "У дороги нет длины в плане.");
+	}
+}
+
 void RoadBuilder::ground_heights(const QVector<Math::Vec3> &points, QVector<double> &heights) const
 {
 	const int count = int(points.size());
@@ -1876,33 +2006,8 @@ void RoadBuilder::ground_heights(const QVector<Math::Vec3> &points, QVector<doub
 
 	if (from_terrain)
 	{
-		// Straight from the Landscape Terrain, a batch at a time: no raycasts.
-		Vector<LandscapeFetchPtr> batch;
 		for (int first = 0; first < missing.size(); first += FETCH_BATCH)
-		{
-			const int size = qMin(FETCH_BATCH, int(missing.size()) - first);
-			while (fetches_.size() < size)
-			{
-				LandscapeFetchPtr fetch = LandscapeFetch::create();
-				fetch->setUses(0);
-				fetch->setUsesHeight(true);
-				fetch->setHolesEnabled(true);
-				fetches_.append(fetch);
-			}
-			batch.clear();
-			for (int k = 0; k < size; ++k)
-			{
-				const Math::Vec3 &point = points[missing[first + k]];
-				fetches_[k]->setFetchPosition(Math::Vec2(point.x, point.y));
-				batch.append(fetches_[k]);
-			}
-			LandscapeFetch::fetchForce(batch);
-			for (int k = 0; k < size; ++k)
-			{
-				heights[missing[first + k]] = batch[k]->isIntersection() ? double(batch[k]->getPosition().z)
-					: NO_GROUND;
-			}
-		}
+			fetch_terrain(points, heights, first, qMin(FETCH_BATCH, int(missing.size()) - first), &missing);
 	} else
 	{
 		// A ray down at every point. The road itself, its old mesh and its preview
@@ -1925,17 +2030,27 @@ void RoadBuilder::ground_heights(const QVector<Math::Vec3> &points, QVector<doub
 		ground_cache_.insert(ground_key(points[i], !from_terrain), heights[i]);
 }
 
+void RoadBuilder::update_grid_hashes()
+{
+	grid_hash_ = state_hash(snapshot(true));
+	grid_old_hash_ = state_hash(snapshot());
+}
+
 void RoadBuilder::rebuild_grid(bool on_ground)
 {
+	terrain_dirty_ = !generating_terrain_;
 	grid_ = RoadGrid();
+	midpoint_normals_.clear();
 	bend_ = RoadBend();
+	cutout_ = RoadGrid();
+	clutter_ribbon_ = RoadGrid();
+	margin_preview_ = {};
 	preview_dirty_ = true;
 	// Before the state is taken: it has the meshes to bend in it.
 	if (settings_.output == ROAD_OUTPUT_BENT)
 		load_bend_parts();
-	grid_state_ = snapshot();
-	grid_hash_ = state_hash(snapshot(true));
-	grid_old_hash_ = state_hash(grid_state_);
+	grid_state_ = snapshot(false, &terrain_filter_state_);
+	update_grid_hashes();
 	grid_draft_ = !on_ground && settings_.snap_to_ground && settings_.output != ROAD_OUTPUT_BENT;
 
 	const CurvePoints points = editor_.getPoints();
@@ -1954,10 +2069,22 @@ void RoadBuilder::rebuild_grid(bool on_ground)
 		values.widths.append(point_width(path->getChild(i)));
 	}
 
+	// Subdivide uses t = 0.5, which need not be halfway along the arc.
+	const auto midpoint_distance = [&](int span) {
+		const int sample = (measured.point_samples[span] + measured.point_samples[span + 1]) / 2;
+		return measured.distances[sample];
+	};
+
 	// A bent mesh follows the curve itself: no grid, no ground.
 	if (settings_.output == ROAD_OUTPUT_BENT)
 	{
 		rebuild_bend(points, values.widths, measured.point_samples, measured.samples, measured.distances);
+		if (!bend_.isEmpty())
+		{
+			for (int span = 0; span < points.spans(); ++span)
+				midpoint_normals_.append(bend_frame(midpoint_distance(span)).up);
+			rebuild_cutout();
+		}
 		return;
 	}
 
@@ -1969,13 +2096,13 @@ void RoadBuilder::rebuild_grid(bool on_ground)
 			"У дороги получилось бы больше %1 рядов: увеличьте «Шаг» или «Угол на поворотах».").arg(MAX_STATIONS));
 		return;
 	}
-	add_color_stations(stations, settings_, points.closed);
+	const bool colors = settings_.usesColorMasks();
+	if (colors) add_color_stations(stations, settings_, points.closed);
 	add_cut_stations(stations, double(settings_.piece_length));
 	if (stations.size() < 2)
 		return;
 
 	// The fade of R at the edges needs a column of vertices that far from each edge.
-	const bool colors = settings_.vertex_colors;
 	const bool edge_columns = colors && settings_.color_edge > 0.0f;
 	RoadGrid &grid = grid_;
 	grid.columns = settings_.columns + (edge_columns ? 2 : 0);
@@ -1984,9 +2111,7 @@ void RoadBuilder::rebuild_grid(bool on_ground)
 	const int columns = grid.columns;
 	const int row_size = columns + 1;
 	grid.vertices.resize(grid.stations * row_size);
-	grid.uvs.resize(grid.stations * row_size);
-	grid.normals.resize(grid.stations * row_size);
-	grid.colors.fill(Math::vec4(1.0f, 1.0f, 1.0f, 1.0f), grid.stations * row_size);
+	grid.uvs.resize(grid.vertices.size());
 
 	// Where every vertex of a row is across the road, from 0 on the left edge to 1 on
 	// the right one; the edge columns of the vertex colors go in among the strips.
@@ -2105,10 +2230,12 @@ void RoadBuilder::rebuild_grid(bool on_ground)
 	// keeps to the place, whatever the ground under it).
 	if (colors)
 	{
+		grid.masks.resize(grid.vertices.size());
 		const int count = points.count();
 		const auto green_at_point = [count](int point) { return (point % qMax(count, 1)) % 2 == 0 ? 1.0 : 0.0; };
 		const double start_fade = points.closed ? 0.0 : double(settings_.color_start_fade);
 		const double end_fade = points.closed ? 0.0 : double(settings_.color_end_fade);
+		const double clip = settings_.color_noise_clip / 100.;
 		for (int i = 0; i < grid.stations; ++i)
 		{
 			const Station &station = stations[i];
@@ -2139,11 +2266,22 @@ void RoadBuilder::rebuild_grid(bool on_ground)
 					const double a = across[index];
 					red *= Math::clamp(qMin(a, 1.0 - a) / edges[i], 0.0, 1.0);
 				}
-				const double blue = place_noise(grid.vertices[index], double(settings_.color_noise_size));
-				grid.colors[index] = Math::vec4(float(red), float(green), float(blue), 1.0f);
+				const double noise = place_noise(grid.vertices[index], double(settings_.color_noise_size));
+				const double blue = noise > clip ? (noise - clip) / (1. - clip) : 0.;
+				grid.masks[index] = Math::vec4(float(red), float(green), float(blue), 1.0f);
 			}
 		}
+		if (settings_.output == ROAD_OUTPUT_TERRAIN)
+		{
+			grid.color_across = std::move(across);
+			grid.color_along.reserve(grid.stations);
+			for (const auto &station : stations)
+				grid.color_along.append(station.span+station.along);
+		}
 	}
+
+	if (settings_.vertex_colors) grid.colors = grid.masks;
+	else grid.colors.fill(Math::vec4(1.0f, 1.0f, 1.0f, 1.0f), grid.vertices.size());
 
 	// The roll: every row leans about the curve, the right edge down for a positive
 	// one. On the ground it shows only where the road keeps to the curve.
@@ -2167,11 +2305,11 @@ void RoadBuilder::rebuild_grid(bool on_ground)
 	// a little higher or lower than they are.
 	// Near a point marked "off the ground" the road keeps to the height of the curve,
 	// and goes over to the ground smoothly between such a point and an ordinary one.
-	const bool decal = settings_.output == ROAD_OUTPUT_DECAL;
+	const bool decal = isDecalOutput(settings_.output);
 	// The lift is everywhere, at the height of the curve too: the points are put on the
 	// ground, and a mesh that goes through them flickers with it.
 	const double lift = decal ? double(settings_.decal_lift) : double(settings_.ground_offset);
-	const bool snap = settings_.snap_to_ground && on_ground;
+	const bool snap = (settings_.snap_to_ground || generating_terrain_) && on_ground;
 	QVector<Math::Vec3> wanted;
 	if (snap)
 	{
@@ -2184,11 +2322,20 @@ void RoadBuilder::rebuild_grid(bool on_ground)
 		}
 	}
 	QVector<double> heights;
-	ground_heights(wanted, heights);
+	if (generating_terrain_)
+	{
+		heights.resize(wanted.size());
+		RoadLayer::withoutPrevious(root_,settings_.terrain_layer,[&]() {
+			for (int k = 0; k < wanted.size(); k += FETCH_BATCH)
+				fetch_terrain(wanted,heights,k,std::min(FETCH_BATCH,int(wanted.size())-k));
+		});
+	} else ground_heights(wanted, heights);
 	int next_height = 0;
 	for (int i = 0; i < grid.stations; ++i)
 	{
 		const double ground = snap ? stations[i].ground : 0.0;
+		const int section = generating_terrain_ && ground > 0
+			? terrain_.nearest(stations[i].position, stations[i].span) : -1;
 		for (int j = 0; j <= columns; ++j)
 		{
 			Math::Vec3 &vertex = grid.vertices[grid.index(i, j)];
@@ -2199,13 +2346,50 @@ void RoadBuilder::rebuild_grid(bool on_ground)
 				continue;
 			}
 			// No ground under the vertex: it stays at the height of the curve.
-			const double height = heights[next_height++];
+			double height = heights[next_height++];
+			if (section >= 0 && hasGround(height))
+				height = terrain_.project(section,vertex,height);
 			const Math::Vec3 on_ground(vertex.x, vertex.y,
-				Math::Scalar((no_ground(height) ? double(vertex.z) : height) + lift));
+				Math::Scalar((hasGround(height) ? height : double(vertex.z)) + lift));
 			vertex = on_curve + (on_ground - on_curve) * Math::Scalar(ground);
 		}
 	}
 
+	// Pieces of about the same length, none longer than piece_length.
+	grid.piece_starts.append(0);
+	if (settings_.piece_length > 0.0f && grid.length > double(settings_.piece_length))
+	{
+		const int pieces = int(std::ceil(grid.length / double(settings_.piece_length)));
+		for (int p = 1; p < pieces; ++p)
+		{
+			const double target = grid.length * double(p) / double(pieces);
+			int best = grid.piece_starts.last() + 1;
+			for (int i = best; i < grid.stations - 1; ++i)
+			{
+				if (std::abs(stations[i].distance - target) < std::abs(stations[best].distance - target))
+					best = i;
+			}
+			if (best < grid.stations - 1 && best > grid.piece_starts.last())
+				grid.piece_starts.append(best);
+		}
+	}
+
+	// A decal piece of too many triangles is cut into equal parts.
+	if (isDecalOutput(settings_.output))
+	{
+		const int max_rows = qMax(1, MAX_DECAL_TRIANGLES / (2 * columns));
+		QVector<int> starts;
+		for (int piece = 0; piece < grid.piece_starts.size(); ++piece)
+		{
+			const int first = grid.piece_starts[piece];
+			const int rows = grid.pieceEnd(piece) - first;
+			const int parts = qMax(1, (rows + max_rows - 1) / max_rows);
+			for (int k = 0; k < parts; ++k)
+				starts.append(first + rows * k / parts);
+		}
+		grid.piece_starts = starts;
+	}
+	grid.normals.resize(grid.vertices.size());
 	// Normals from the neighbours in the grid, the whole road at once: the pieces it
 	// is cut into join without a seam in the lighting.
 	const bool closed = points.closed;
@@ -2237,762 +2421,76 @@ void RoadBuilder::rebuild_grid(bool on_ground)
 		}
 	}
 
-	// Pieces of about the same length, none longer than piece_length.
-	grid.piece_starts.append(0);
-	if (settings_.piece_length > 0.0f && grid.length > double(settings_.piece_length))
+	// Interpolate the overlay normals at the centre of each span after
+	// roll and ground projection. Hovering needs no additional terrain queries.
+	const auto center_normal = [&](int row) {
+		return (grid.normals[grid.index(row, columns / 2)]
+			+ grid.normals[grid.index(row, (columns + 1) / 2)]) * 0.5f;
+	};
+	int lower_row = 0;
+	for (int span = 0; span < points.spans(); ++span)
 	{
-		const int pieces = int(std::ceil(grid.length / double(settings_.piece_length)));
-		for (int p = 1; p < pieces; ++p)
-		{
-			const double target = grid.length * double(p) / double(pieces);
-			int best = grid.piece_starts.last() + 1;
-			for (int i = best; i < grid.stations - 1; ++i)
-			{
-				if (std::abs(stations[i].distance - target) < std::abs(stations[best].distance - target))
-					best = i;
-			}
-			if (best < grid.stations - 1 && best > grid.piece_starts.last())
-				grid.piece_starts.append(best);
-		}
+		const double distance = midpoint_distance(span);
+		while (lower_row + 2 < grid.stations && distances[lower_row + 1] < distance) ++lower_row;
+		const double step = distances[lower_row + 1] - distances[lower_row];
+		const float t = step > 1e-9 ? float(qBound(0.0, (distance - distances[lower_row]) / step, 1.0)) : 0.0f;
+		midpoint_normals_.append(center_normal(lower_row) * (1.0f - t) + center_normal(lower_row + 1) * t);
 	}
 
-	// A decal piece of too many triangles is cut into equal parts.
-	if (settings_.output == ROAD_OUTPUT_DECAL)
-	{
-		const int max_rows = qMax(1, MAX_DECAL_TRIANGLES / (2 * columns));
-		QVector<int> starts;
-		for (int piece = 0; piece < grid.piece_starts.size(); ++piece)
-		{
-			const int first = grid.piece_starts[piece];
-			const int rows = grid.pieceEnd(piece) - first;
-			const int parts = qMax(1, (rows + max_rows - 1) / max_rows);
-			for (int k = 0; k < parts; ++k)
-				starts.append(first + rows * k / parts);
-		}
-		grid.piece_starts = starts;
-	}
+	rebuild_cutout();
 }
 
 bool RoadBuilder::isOutdated() const
 {
-	if (!hasRoad() || getNumPieces() == 0)
-		return false;
-	// A road generated by the builds before has the hash of the plain bytes.
-	const QByteArray hash = dataString(root_, STATE_DATA).toUtf8();
-	return hash != state_hash(snapshot(true)) && hash != state_hash(snapshot());
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// Material and folder.
-////////////////////////////////////////////////////////////////////////////////
-bool RoadBuilder::takeMaterial(const Vector<UGUID> &guids)
-{
-	if (!hasRoad())
-	{
-		report(MSG_WARNING, uiText("Create a road or select an existing one first.", "Сначала создайте дорогу или выделите существующую."));
-		return false;
-	}
-	for (const UGUID &guid : guids)
-	{
-		// A .mat asset, or a material made by the import of another asset, or a material
-		// of the Materials window.
-		UGUID file_guid;
-		const String asset_path = AssetManager::getAssetPathFromGUID(guid);
-		if (!asset_path.empty() && QFileInfo(QString::fromUtf8(asset_path.get())).suffix().toLower() == QLatin1String("mat"))
-			file_guid = AssetManager::getAssetGUIDFromPath(asset_path);
-		else if (extensionOf(guid) == QLatin1String("mat"))
-			file_guid = guid;
-		MaterialPtr material = file_guid.isValid() ? Materials::findMaterialByFileGUID(file_guid) : MaterialPtr();
-		if (!material)
-			material = Materials::findMaterialByGUID(guid);
-		if (material)
-			return take_material(material);
-	}
-	report(MSG_WARNING, guids.empty() ? uiText("Select a material in the Asset Browser first.", "Сначала выделите материал в Asset Browser.")
-		: uiText("That is not a material: pick a material asset.", "Это не материал: выберите ассет материала."));
-	return false;
-}
-
-bool RoadBuilder::showMaterial() const
-{
-	// None picked: the default one of the kind, if it is a file of the project.
-	UGUID file = guidOf(settings_.material);
-	if (!file.isValid())
-	{
-		if (const MaterialPtr material = default_road_material(settings_.output == ROAD_OUTPUT_DECAL))
-			file = material->getFileGUID();
-	}
-	if (!hasRoad() || !file.isValid())
-		return false;
-	const String path = FileSystem::getVirtualPath(file);
-	const UGUID asset = path.empty() ? UGUID() : AssetManager::getAssetGUIDFromPath(path);
-	return showAssetInBrowser(asset.isValid() ? asset : file);
-}
-
-bool RoadBuilder::take_material(const MaterialPtr &material)
-{
-	// A decal shows only a decal material, a mesh only a mesh one.
-	const bool decal = settings_.output == ROAD_OUTPUT_DECAL;
-	if (!material_suits(material, decal ? Node::DECAL_MESH : Node::OBJECT_MESH_STATIC))
-	{
-		report(MSG_WARNING, decal
-			? uiText("This material can not be put on a decal: pick a decal material (decal_base, its children or a decal Material Graph).",
-				"Этот материал нельзя назначить декали: выберите материал декали (decal_base, его наследники или Material Graph для декали).")
-			: uiText("This material can not be put on a mesh: pick a mesh material (mesh_base, its children or a mesh Material Graph).",
-				"Этот материал нельзя назначить мешу: выберите материал меша (mesh_base, его наследники или Material Graph для меша)."));
-		return false;
-	}
-
-	const UGUID file_guid = material->getFileGUID();
-	if (!file_guid.isValid())
-	{
-		report(MSG_WARNING, uiText("This material has no file in the project; pick a material asset.",
-			"У этого материала нет файла в проекте; выберите ассет материала."));
-		return false;
-	}
-
-	// One step of the undo history: the material of the road and of its pieces.
-	::UnigineEditor::Undo::begin();
-	settings_.material = QString::fromUtf8(file_guid.makeString().get());
-	save_settings(true, false);
-	apply_material(material);
-	::UnigineEditor::Undo::commit();
-	report(MSG_INFO, QString());
-	notify_changed();
-	return true;
-}
-
-void RoadBuilder::clearMaterial()
-{
-	if (!hasRoad())
-		return;
-	::UnigineEditor::Undo::begin();
-	settings_.material.clear();
-	save_settings(true, false);
-	apply_material(default_road_material(settings_.output == ROAD_OUTPUT_DECAL));
-	::UnigineEditor::Undo::commit();
-	notify_changed();
-}
-
-void RoadBuilder::apply_decal_settings()
-{
-	const NodePtr holder = mesh_node();
-	if (!holder)
-		return;
-	// Pieces of a bent mesh while the road is made into something else: their distances
-	// are those of the LODs of their assets, the grid ones would break them.
-	const bool foreign_bent = settings_.output != ROAD_OUTPUT_BENT
-		&& dataString(root_, KIND_DATA).startsWith(QLatin1String("bent"));
-	for (int i = 0, num = holder->getNumChildren(); i < num; ++i)
-	{
-		const NodePtr piece = holder->getChild(i);
-		if (piece->getType() == Node::OBJECT_MESH_STATIC)
-		{
-			if (!foreign_bent)
-				apply_distances(checked_ptr_cast<Object>(piece));
-			continue;
-		}
-		if (piece->getType() != Node::DECAL_MESH)
-			continue;
-		DecalMeshPtr decal = checked_ptr_cast<DecalMesh>(piece);
-		decal->setRadius(settings_.decal_depth);
-		decal->setMaxVisibleDistance(settings_.decal_visible_distance > 0.0f ? settings_.decal_visible_distance : Math::Consts::INF);
-		decal->setMaxFadeDistance(settings_.decal_fade_distance);
-	}
-	if (preview_ && !preview_.isDeleted())
-		apply_distances(preview_);
-	for (const DecalMeshPtr &preview : decal_previews_)
-	{
-		if (!preview || preview.isDeleted())
-			continue;
-		preview->setRadius(settings_.decal_depth);
-		preview->setMaxVisibleDistance(settings_.decal_visible_distance > 0.0f ? settings_.decal_visible_distance : Math::Consts::INF);
-		preview->setMaxFadeDistance(settings_.decal_fade_distance);
-	}
-}
-
-void RoadBuilder::apply_distances(const ObjectPtr &object) const
-{
-	if (!object)
-		return;
-	const bool bent = settings_.output == ROAD_OUTPUT_BENT;
-	const QHash<QString, BendSource::Surface> surfaces = bent ? bend_surfaces() : QHash<QString, BendSource::Surface>();
-	for (int surface = 0; surface < object->getNumSurfaces(); ++surface)
-	{
-		// What the surface would be seen to without the setting: always for a grid, the
-		// LOD distance of the asset for a bent mesh.
-		float visible = Math::Consts::INF;
-		float fade = 0.0f;
-		const auto it = surfaces.constFind(QString::fromUtf8(object->getSurfaceName(surface)));
-		if (it != surfaces.constEnd())
-		{
-			visible = it->max_visible;
-			fade = it->max_fade;
-		}
-		if (settings_.decal_visible_distance > 0.0f && settings_.decal_visible_distance < visible)
-		{
-			visible = settings_.decal_visible_distance;
-			fade = settings_.decal_fade_distance;
-		}
-		object->setMaxVisibleDistance(visible, surface);
-		object->setMaxFadeDistance(fade, surface);
-	}
-}
-
-// The pieces of the road get the material at once: no Generate is needed for it.
-void RoadBuilder::apply_material(const MaterialPtr &material)
-{
-	// The preview shows the new material.
-	preview_dirty_ = true;
-	const NodePtr holder = mesh_node();
-	if (!holder || !material)
-		return;
-	// Not on the pieces of a bent mesh the road was made into before: they keep the
-	// materials of their assets.
-	if (dataString(root_, KIND_DATA).startsWith(QLatin1String("bent")))
-		return;
-	SetMaterialsAction *action = new SetMaterialsAction;
-	for (int i = 0, num = holder->getNumChildren(); i < num; ++i)
-	{
-		const NodePtr piece = holder->getChild(i);
-		if (is_piece(piece) && material_suits(material, piece->getType()))
-			action->set(piece, material->getGUID());
-	}
-	if (action->isEmpty())
-		delete action;
-	else
-		::UnigineEditor::Undo::apply(action);
-}
-
-QString RoadBuilder::getMaterialName() const
-{
-	const UGUID picked = guidOf(settings_.material);
-	if (picked.isValid() && FileSystem::getVirtualPath(picked).empty())
-		return uiText("(missing material)", "(материал не найден)");
-
-	// What the pieces of the kind have (it may have been set on them by hand), else the
-	// one picked; empty while that is the default one and none is picked.
-	const bool decal = settings_.output == ROAD_OUTPUT_DECAL;
-	const MaterialPtr material = piece_material(decal ? Node::DECAL_MESH : Node::OBJECT_MESH_STATIC);
-	const MaterialPtr fallback = default_road_material(decal);
-	if (!material || (!picked.isValid() && fallback && material->getGUID() == fallback->getGUID()))
-		return QString();
-	return material_name(material);
-}
-
-QString RoadBuilder::getDefaultMaterialName() const
-{
-	const MaterialPtr material = default_road_material(settings_.output == ROAD_OUTPUT_DECAL);
-	return material ? material_name(material) : QString();
-}
-
-QString RoadBuilder::defaultFolder()
-{
-	// The folder of the world, as a path in the data of the project.
-	QString world = QDir::fromNativeSeparators(QString::fromUtf8(FileSystem::getVirtualPath(World::getPath()).get()));
-	QString folder = QFileInfo(world).path();
-	if (world.isEmpty() || folder == QLatin1String(".") || QDir::isAbsolutePath(folder))
-		folder.clear();
-	return folder.isEmpty() ? QString::fromUtf8(DEFAULT_FOLDER_NAME) : folder + QLatin1Char('/') + QString::fromUtf8(DEFAULT_FOLDER_NAME);
-}
-
-QString RoadBuilder::getFolder() const
-{
-	return settings_.folder.isEmpty() ? defaultFolder() : settings_.folder;
-}
-
-bool RoadBuilder::hasGeneratedFiles() const
-{
-	return hasRoad() && !dataString(root_, FILES_DATA).isEmpty();
-}
-
-bool RoadBuilder::showGeneratedFiles() const
-{
-	if (!hasRoad())
-		return false;
-	for (const QString &file : dataString(root_, FILES_DATA).split(QLatin1Char('\n'), Qt::SkipEmptyParts))
-	{
-		if (showAssetInBrowser(AssetManager::getAssetGUIDFromPath(file.toUtf8().constData())))
-			return true;
-	}
-	return false;
-}
-
-bool RoadBuilder::setFolderFromDisk(const QString &absolute_path)
-{
-	const QString data = QDir::cleanPath(dataPath());
-	const QString folder = QDir::cleanPath(QDir::fromNativeSeparators(absolute_path));
-	if (!folder.startsWith(data + QLatin1Char('/'), Qt::CaseInsensitive) && folder.compare(data, Qt::CaseInsensitive) != 0)
-	{
-		report(MSG_WARNING, uiText("The folder must be inside the data folder of the project.",
-			"Папка должна быть внутри папки data проекта."));
-		return false;
-	}
-
-	RoadSettings settings = settings_;
-	settings.folder = folder.mid(data.size() + 1);
-	if (settings.folder.isEmpty())
-		settings.folder = QString::fromUtf8(".");
-	setSettings(settings);
-	report(MSG_INFO, QString());
-	return true;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// Generate.
-////////////////////////////////////////////////////////////////////////////////
-MeshPtr RoadBuilder::make_road_mesh(int piece, Math::Vec3 &pivot) const
-{
-	return make_grid_mesh(grid_.piece_starts[piece], grid_.pieceEnd(piece), pivot, true);
-}
-
-MeshPtr RoadBuilder::make_grid_mesh(int first, int last, Math::Vec3 &pivot, bool collision) const
-{
-	// The piece is put where the middle of its bounds is.
-	Math::Vec3 minimum = grid_.vertices[grid_.index(first, 0)];
-	Math::Vec3 maximum = minimum;
-	for (int i = first; i <= last; ++i)
-	{
-		for (int j = 0; j <= grid_.columns; ++j)
-		{
-			minimum = Math::min(minimum, grid_.vertices[grid_.index(i, j)]);
-			maximum = Math::max(maximum, grid_.vertices[grid_.index(i, j)]);
-		}
-	}
-	pivot = (minimum + maximum) * Math::Scalar(0.5);
-
-	MeshPtr mesh = Mesh::create();
-	const int surface = mesh->addSurface(fileNameOf(getRoadName(), QString::fromUtf8(ROOT_NODE_NAME)).toUtf8().constData());
-	for (int i = first; i <= last; ++i)
-	{
-		for (int j = 0; j <= grid_.columns; ++j)
-		{
-			const int index = grid_.index(i, j);
-			mesh->addVertex(Math::vec3(grid_.vertices[index] - pivot), surface);
-			mesh->addTexCoord0(grid_.uvs[index], surface);
-			// The second UV channel and the vertex colors the way a mesh imported from
-			// a 3D package has them: without them the engine gives every vertex UV1
-			// (0, 0) and a black color of zero alpha, and a material that reads them
-			// (decal materials do) goes wrong on the road.
-			mesh->addTexCoord1(grid_.uvs[index], surface);
-			mesh->addColor(grid_.colors[index], surface);
-			mesh->addNormal(grid_.normals[index], surface);
-		}
-	}
-	// Two triangles per cell, their diagonals alternating like the cells of a chess
-	// board, as in the planes of the engine: the grid bends evenly whichever way the
-	// ground slopes.
-	const int row = grid_.columns + 1;
-	for (int i = 0; i < last - first; ++i)
-	{
-		for (int j = 0; j < grid_.columns; ++j)
-		{
-			const int a = i * row + j;
-			const int b = a + 1;
-			const int c = a + row;
-			const int d = c + 1;
-			const int indices[2][6] = {{a, b, d, d, c, a}, {a, b, c, d, c, b}};
-			for (int k : indices[(i ^ j) & 1])
-				mesh->addIndex(k, surface);
-		}
-	}
-	mesh->createTangents(surface);
-	mesh->createBounds(surface);
-	if (collision)
-		mesh->createCollisionData(surface);
-	return mesh;
-}
-
-MaterialPtr RoadBuilder::piece_material(Node::TYPE type) const
-{
-	const bool decal = type == Node::DECAL_MESH;
-	// The pieces of a grid road, of that kind (a bent piece is a mesh too).
-	const QString kind = dataString(root_, KIND_DATA);
-	if (kind.isEmpty() || kind == QLatin1String(decal ? "decal" : "mesh"))
-	{
-		if (const NodePtr holder = mesh_node())
-		{
-			for (int i = 0, num = holder->getNumChildren(); i < num; ++i)
-			{
-				const NodePtr piece = holder->getChild(i);
-				if (piece->getType() != type)
-					continue;
-				if (const MaterialPtr material = material_of(piece))
-					return material;
-				break;
-			}
-		}
-	}
-	const MaterialPtr material = Materials::findMaterialByFileGUID(guidOf(settings_.material));
-	if (material_suits(material, type))
-		return material;
-	return default_road_material(decal);
-}
-
-bool RoadBuilder::generate()
-{
-	if (!hasRoad())
-	{
-		report(MSG_WARNING, uiText("Create a road or select an existing one first.", "Сначала создайте дорогу или выделите существующую."));
-		return false;
-	}
-
-	// The pieces are generated as they are, shown.
-	show_hidden_pieces();
-	// The ground may have changed since the grid was drawn: it is measured anew.
-	ground_cache_.clear();
-	const bool bent = settings_.output == ROAD_OUTPUT_BENT;
-	if (bent)
-	{
-		// The assets may have changed too.
-		bend_sources_.clear();
-		bend_errors_.clear();
-	}
-	rebuild_grid();
-	if (bent && bend_.isEmpty())
-	{
-		report(MSG_WARNING, getBendError().isEmpty()
-			? uiText("Add the meshes to bend, at least one of them a Pattern.",
-				"Добавьте меши для изгиба, хотя бы один - «Паттерн».")
-			: getBendError());
-		return false;
-	}
-	if (!canGenerate())
-	{
-		report(MSG_WARNING, uiText("The road needs at least two points.", "Дороге нужно минимум две точки."));
-		return false;
-	}
-
-	QString folder = getFolder();
-	if (folder == QLatin1String("."))
-		folder.clear();
-	if (!folder.isEmpty() && !AssetManager::isDirectory(folder.toUtf8().constData())
-		&& !AssetManager::createDirectory(folder.toUtf8().constData()))
-	{
-		report(MSG_ERROR, uiText("Could not create the folder %1.", "Не удалось создать папку %1.").arg(folder));
-		return false;
-	}
-
-	// The files of a road keep the name they got the first time, in the same folder:
-	// a road that is renamed or regenerated overwrites its own files. A copy of a road
-	// made by the editor has the data of the original: it gets files of its own and
-	// leaves those of the original.
-	bool own_files = false;
-	const QStringList old_files = ownGeneratedFiles(root_, road_generated_data(), &own_files);
-	const int num_pieces = bent ? int(bend_.piece_starts.size()) : int(grid_.piece_starts.size());
-	const QString base = pickBaseName(root_, road_generated_data(), own_files, folder,
-		fileNameOf(getRoadName(), QString::fromUtf8(ROOT_NODE_NAME)), num_pieces, old_files);
-
-	const bool decal = settings_.output == ROAD_OUTPUT_DECAL;
-	const Node::TYPE piece_type = decal ? Node::DECAL_MESH : Node::OBJECT_MESH_STATIC;
-	// The pieces of another kind than the last Generate made (a mesh road made into a
-	// bent one, another asset bent) are not kept: they are of other surfaces.
-	QString kind = QString::fromUtf8(decal ? "decal" : "mesh");
-	if (bent)
-	{
-		kind = QString::fromUtf8("bent");
-		for (const RoadBendPart &part : settings_.bend_parts)
-			kind += QLatin1Char(':') + part.source;
-	}
-	const QString old_kind = dataString(root_, KIND_DATA);
-	const bool same_kind = old_kind == kind || (old_kind.isEmpty() && !bent);
-	// The material of a piece made from scratch: the one of the road if it suits the
-	// kind of the pieces, else the default one of the kind.
-	MaterialPtr material = Materials::findMaterialByFileGUID(guidOf(settings_.material));
-	if (!material_suits(material, piece_type))
-		material = default_road_material(decal);
-
-	// The pieces the road has are kept, in order: they only get the new geometry (their
-	// files are written anew) and their new places, so whatever was set on them by hand
-	// - the material first of all - stays. A piece added to a longer road is a copy of
-	// the first one, with all of that too. Pieces of the other kind (Mesh <-> Decal)
-	// are replaced.
-	// Decals are made anew every time, with the material of the one they replace: the
-	// engine keeps the projection of a mesh decal per node from its first mesh on, and
-	// a copy of a decal shares it with the original - given another mesh, it makes that
-	// projection anew for both, and the original is drawn with the triangles of the copy
-	// (gaps along the edges, stretched triangles).
-	const NodePtr holder = mesh_node();
-	QVector<NodePtr> old_pieces;
-	NodePtr pattern;
-	for (int i = 0, num = holder->getNumChildren(); i < num; ++i)
-	{
-		const NodePtr child = holder->getChild(i);
-		if (child->getType() != piece_type || !same_kind)
-			continue;
-		old_pieces.append(child);
-		if (!pattern)
-			pattern = child;
-	}
-	// What the pieces have now, before their files are written anew: the surfaces of the
-	// old mesh are still there to be read. Those of all the pieces: the ones that go away
-	// have those files too until then, and Ctrl+Z brings them back.
-	QHash<int, PieceState> piece_states;
-	for (int i = 0, num = holder->getNumChildren(); i < num; ++i)
-	{
-		const NodePtr child = holder->getChild(i);
-		if (is_piece(child))
-			piece_states.insert(child->getID(), PieceState::ofAll(child));
-	}
-	QVector<PieceState> old_states;
-	for (const NodePtr &piece : old_pieces)
-		old_states.append(piece_states.value(piece->getID()));
-	Vector<NodePtr> created;
-	QVector<NodePtr> kept;
-	QVector<Math::Mat4> kept_transforms;
-	QVector<PieceState> kept_states;
-	QStringList files;
-
-	// All the meshes are made first.
-	QVector<MeshPtr> meshes;
-	QVector<Math::Vec3> pivots;
-	for (int piece = 0; piece < num_pieces; ++piece)
-	{
-		Math::Vec3 pivot;
-		meshes.append(bent ? bend_mesh(bend_.piece_starts[piece], bend_.pieceEnd(piece), pivot) : make_road_mesh(piece, pivot));
-		pivots.append(pivot);
-	}
-
-	// The files written over are a part of the undo step: Ctrl+Z gives them back what
-	// they had. All the files are written first, and the scene is changed only when every
-	// one of them is; the editor is kept from picking the files up on its own meanwhile.
-	SetFilesAction *file_action = new SetFilesAction;
-	AssetManager::blockAutoRefresh();
-	QVector<bool> existed;
-	{
-		QString error;
-		if (!writeMeshFiles(folder, base, meshes, file_action, files, existed, error))
-		{
-			AssetManager::unblockAutoRefresh();
-			report(MSG_ERROR, error);
-			return false;
-		}
-	}
-
-	for (int piece = 0; piece < num_pieces; ++piece)
-	{
-		const QString &file = files[piece];
-		const Math::Vec3 &pivot = pivots[piece];
-		if (existed[piece])
-			Render::reloadResource(file.toUtf8().constData());
-		else
-			AssetManager::importAssetSync(file.toUtf8().constData());
-
-		const UGUID guid = AssetManager::getAssetGUIDFromPath(file.toUtf8().constData());
-		const String mesh_path = guid.isValid() ? FileSystem::guidToPath(guid) : String(file.toUtf8().constData());
-
-		const QString name = QFileInfo(file).completeBaseName();
-		// A decal piece that has had this file is kept, with all that was set on it by
-		// hand. Any other decal piece is made anew, never cloned and never given another
-		// file: the engine keeps the projection of a mesh decal per node from its first mesh
-		// on, a copy shares it with the original, and given another mesh it makes that
-		// projection anew for both - the original is drawn with the triangles of the copy
-		// (gaps along the edges, stretched triangles). A copy of a road made by the editor
-		// gets files of its own: its decals are made anew then too.
-		const bool keep_decal = decal && piece < old_pieces.size()
-			&& FileSystem::getGUID(mesh_path_of(old_pieces[piece]).get()) == guid;
-		if (decal && !keep_decal)
-		{
-			DecalMeshPtr decal_mesh = DecalMesh::create(mesh_path.get());
-			decal_mesh->setRadius(settings_.decal_depth);
-			// What the piece it replaces had: its material and masks.
-			const NodePtr old = piece < old_pieces.size() ? old_pieces[piece] : pattern;
-			const MaterialPtr old_material = old ? material_of(old) : MaterialPtr();
-			if (old_material || material)
-				decal_mesh->setMaterial(old_material ? old_material : material);
-			if (old)
-			{
-				const DecalMeshPtr old_decal = checked_ptr_cast<DecalMesh>(old);
-				decal_mesh->setViewportMask(old_decal->getViewportMask());
-				decal_mesh->setIntersectionMask(old_decal->getIntersectionMask());
-				decal_mesh->setEnabled(old_decal->isEnabled() || old_decal->hasData(HIDDEN_DATA));
-			}
-			decal_mesh->setName(name.toUtf8().constData());
-			decal_mesh->setWorldParent(holder);
-			decal_mesh->setWorldTransform(Math::translate(pivot));
-			decal_mesh->setShowInEditorEnabledRecursive(true);
-			decal_mesh->setSaveToWorldEnabledRecursive(true);
-			created.append(decal_mesh);
-			continue;
-		}
-		if (piece < old_pieces.size())
-		{
-			// A piece that is there: its file has just been written anew and the
-			// engine reloads it; it is only moved to its new place below. The surfaces
-			// it had keep what was set on them by hand; a bent piece that got a surface
-			// it did not have gives it the settings of the asset.
-			const NodePtr node = old_pieces[piece];
-			const PieceState &before = old_states[piece];
-			set_mesh_path(node, mesh_path);
-			if (decal)
-				checked_ptr_cast<DecalMesh>(node)->setRadius(settings_.decal_depth);
-			else if (bent)
-				apply_bend_materials(checked_ptr_cast<Object>(node), &before);
-			else
-			{
-				ObjectMeshStaticPtr object = checked_ptr_cast<ObjectMeshStatic>(node);
-				for (int s = 0; s < object->getNumSurfaces(); ++s)
-				{
-					// The surface of a grid piece is named after the road: renamed (or a
-					// copy of the road), the one surface is matched by its place.
-					const PieceState::Surface *settings = before.surface(object->getSurfaceName(s));
-					if (!settings && before.surfaces.size() == 1 && object->getNumSurfaces() == 1)
-						settings = &before.surfaces[0];
-					if (settings)
-					{
-						PieceState::putSurface(node, s, *settings);
-						PieceState::putExtras(node, s, *settings);
-					}
-				}
-			}
-			node->setName(name.toUtf8().constData());
-			kept.append(node);
-			kept_transforms.append(Math::translate(pivot));
-			kept_states.append(before);
-			continue;
-		}
-
-		NodePtr node;
-		if (pattern)
-		{
-			// The surfaces the first piece has now (its settings were put back above): a
-			// new mesh with a surface of another name would get the default material.
-			const PieceState first = bent ? PieceState() : PieceState::ofAll(pattern);
-			node = pattern->clone();
-			set_mesh_path(node, mesh_path);
-			if (decal)
-				checked_ptr_cast<DecalMesh>(node)->setRadius(settings_.decal_depth);
-			else if (!bent && first.surfaces.size() == 1 && node->getType() == Node::OBJECT_MESH_STATIC
-				&& checked_ptr_cast<ObjectMeshStatic>(node)->getNumSurfaces() == 1)
-			{
-				PieceState::putSurface(node, 0, first.surfaces[0]);
-				PieceState::putExtras(node, 0, first.surfaces[0]);
-			}
-		} else if (decal)
-		{
-			DecalMeshPtr decal_mesh = DecalMesh::create(mesh_path.get());
-			decal_mesh->setRadius(settings_.decal_depth);
-			if (material)
-				decal_mesh->setMaterial(material);
-			node = decal_mesh;
-		} else
-		{
-			ObjectMeshStaticPtr object = ObjectMeshStatic::create(mesh_path.get());
-			if (material)
-				object->setMaterial(material, "*");
-			node = object;
-		}
-		node->setName(name.toUtf8().constData());
-		node->setWorldParent(holder);
-		node->setWorldTransform(Math::translate(pivot));
-		node->setShowInEditorEnabledRecursive(true);
-		node->setSaveToWorldEnabledRecursive(true);
-		created.append(node);
-	}
-	AssetManager::unblockAutoRefresh();
-
-	// The pieces of a bent road get the materials of the assets, surface by surface: a
-	// piece has the surfaces of the meshes it holds.
-	if (bent)
-	{
-		for (const NodePtr &node : created)
-			apply_bend_materials(checked_ptr_cast<Object>(node));
-	}
-
-	// The depth and the distances of the decals are those of the settings, also on the
-	// pieces that were there and on the new ones; the distances of the meshes too.
-	if (!decal)
-	{
-		for (const NodePtr &node : created)
-			apply_distances(checked_ptr_cast<Object>(node));
-		for (const NodePtr &node : kept)
-			apply_distances(checked_ptr_cast<Object>(node));
-	} else
-	{
-		for (const NodePtr &node : created)
-		{
-			DecalMeshPtr decal_mesh = checked_ptr_cast<DecalMesh>(node);
-			decal_mesh->setMaxVisibleDistance(settings_.decal_visible_distance > 0.0f ? settings_.decal_visible_distance : Math::Consts::INF);
-			decal_mesh->setMaxFadeDistance(settings_.decal_fade_distance);
-		}
-		for (const NodePtr &node : kept)
-		{
-			DecalMeshPtr decal_mesh = checked_ptr_cast<DecalMesh>(node);
-			decal_mesh->setMaxVisibleDistance(settings_.decal_visible_distance > 0.0f ? settings_.decal_visible_distance : Math::Consts::INF);
-			decal_mesh->setMaxFadeDistance(settings_.decal_fade_distance);
-		}
-	}
-
-	// What is in "mesh" and is not a piece of the new road: the pieces the road has
-	// got shorter by, and the pieces of the other kind.
-	Vector<NodePtr> removed;
-	for (int i = 0, num = holder->getNumChildren(); i < num; ++i)
-	{
-		const NodePtr child = holder->getChild(i);
-		if (!is_piece(child))
-			continue;
-		bool stays = false;
-		for (const NodePtr &node : kept)
-			stays = stays || node->getID() == child->getID();
-		for (const NodePtr &node : created)
-			stays = stays || node->getID() == child->getID();
-		if (!stays)
-			removed.append(child);
-	}
-
-	// One undo step: the files written over with the pieces that stay, the pieces moved,
-	// the new ones in, the extra ones out, and what the road remembers of its Generate.
-	SetNodeDataAction *data_action = new SetNodeDataAction;
-	setGeneratedData(data_action, root_, road_generated_data(), generatedFileList(files, old_files), base, folder);
-	data_action->set(root_, STATE_DATA, state_hash(snapshot(true)));
-	data_action->set(root_, KIND_DATA, kind.toUtf8());
-
-	// The pieces that come and go are in the step too, as they do not move: when a file is
-	// written over, every piece that has it starts the surfaces of a new name from nothing,
-	// a removed one and one the undo has taken away as well. Ctrl+Z and Ctrl+Y write the
-	// files again, so such a piece gets back what it had each time.
-	QVector<NodePtr> step_pieces = kept;
-	QVector<PieceState> step_states = kept_states;
-	QVector<Math::Mat4> step_transforms = kept_transforms;
-	for (const NodePtr &node : removed)
-	{
-		step_pieces.append(node);
-		step_states.append(piece_states.value(node->getID()));
-		step_transforms.append(node->getWorldTransform());
-	}
-	for (const NodePtr &node : created)
-	{
-		step_pieces.append(node);
-		step_states.append(PieceState::ofAll(node));
-		step_transforms.append(node->getWorldTransform());
-	}
-	// What the step of the pieces does not give back, around it (see SetPieceExtrasAction).
-	SetPieceExtrasAction *extras_undone = new SetPieceExtrasAction(SetPieceExtrasAction::ON_UNDO);
-	SetPieceExtrasAction *extras_redone = new SetPieceExtrasAction(SetPieceExtrasAction::ON_REDO);
-	for (int i = 0; i < step_pieces.size(); ++i)
-	{
-		extras_undone->add(step_pieces[i], step_states[i]);
-		extras_redone->add(step_pieces[i], PieceState::ofAll(step_pieces[i]));
-	}
-	::UnigineEditor::Undo::begin();
-	::UnigineEditor::Undo::apply(extras_undone);
-	commitGenerate(file_action, step_pieces, step_states, step_transforms, created, removed, data_action);
-	::UnigineEditor::Undo::apply(extras_redone);
-	::UnigineEditor::Undo::commit();
-
-	report(MSG_INFO, uiText("Generated %1 pieces, %2 triangles, in %3.", "Создано кусков: %1, треугольников: %2, папка: %3.")
-		.arg(kept.size() + created.size()).arg(bent ? bend_.triangles : grid_.numTriangles())
-		.arg(folder.isEmpty() ? QString::fromUtf8("data") : folder));
-	notify_changed();
-	return true;
+	return hasRoad() && getNumPieces() > 0 && !is_up_to_date();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 // Every frame while the tool is active.
 ////////////////////////////////////////////////////////////////////////////////
+static std::optional<Math::Vec3> profile_hit(QWidget *viewport, const QPointF &global)
+{
+	Math::Vec3 a,b;
+	if (!viewport || !World::isLoaded() || !screenRay(viewport,viewport->mapFromGlobal(global),a,b)) return {};
+	const auto terrain = Landscape::getActiveTerrain();
+	if (!terrain) return {};
+	SurfaceFilter filter;
+	filter.surface_types = SurfaceFilter::TERRAIN;
+	filter.look_through = true;
+	const auto hit = raycastSurface(a,b,filter,{});
+	if (!hit.found || !hit.allowed || !hit.object || hit.object->getID()!=terrain->getID()) return {};
+	return hit.point;
+}
+
 bool RoadBuilder::eventFilter(QObject *watched, QEvent *event)
 {
-	if (!active_ || !hasRoad())
+	if (!active_) return false;
+	if (capture_release_ && event->type() == QEvent::MouseButtonPress)
+		capture_release_ = false;
+	if (capture_release_ && event->type() == QEvent::MouseButtonRelease && watched->isWidgetType()
+		&& static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton)
+	{
+		capture_release_ = false;
+		return findViewportWidget(watched) != nullptr;
+	}
+	if (capture_layer_ >= 0)
+	{
+		if (event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape
+			&& isEscapeFree(watched))
+		{
+			setProfileCapture(-1);
+			return true;
+		}
+		if (event->type() != QEvent::MouseButtonPress && event->type() != QEvent::MouseButtonDblClick) return false;
+		const auto *mouse = static_cast<QMouseEvent *>(event);
+		auto *viewport = findViewportWidget(watched);
+		if (!viewport || mouse->button()!=Qt::LeftButton || (mouse->modifiers() & Qt::AltModifier)) return false;
+		capture_release_ = true;
+		if (auto hit = profile_hit(viewport,mouse->globalPosition())) capture_profile_point(*hit);
+		else report(MSG_WARNING,uiText("Click the active Landscape Terrain.","Щёлкните по активному Landscape Terrain."));
+		return true;
+	}
+	if (!hasRoad())
 		return false;
 
 	if (event->type() == QEvent::KeyPress && isAddingPoints()
@@ -3001,7 +2499,7 @@ bool RoadBuilder::eventFilter(QObject *watched, QEvent *event)
 		setAddingPoints(false);
 		return true;
 	}
-	return editor_.handleEvent(watched, event);
+	return editor_.handleEvent(watched, event, CURVE_DRAW_STEPS, midpoint_normals_);
 }
 
 void RoadBuilder::update()
@@ -3028,6 +2526,16 @@ void RoadBuilder::update()
 		setAddingPoints(false);
 		notify_changed();
 	}
+	if (capture_layer_ >= 0)
+	{
+		if (!World::isLoaded() || !Landscape::getActiveTerrain()) setProfileCapture(-1);
+		else
+		{
+			const QPoint cursor = QCursor::pos();
+			const auto hit = profile_hit(findViewportWidget(QApplication::widgetAt(cursor)),cursor);
+			MeasureTool::drawRuler(profile_start_ ? &*profile_start_ : nullptr,hit ? &*hit : nullptr);
+		}
+	}
 	if (!hasRoad())
 	{
 		remove_preview();
@@ -3042,23 +2550,32 @@ void RoadBuilder::update()
 		{
 			load_settings();
 			editor_.setClosed(settings_.closed);
-			apply_decal_settings();
+		if (!damaged_settings_) apply_decal_settings();
 			// The material is not a part of the state of the grid: the preview gets it here.
 			preview_dirty_ = true;
 			notify_changed();
 		}
 	}
 
-	editor_.update();
+	if (capture_layer_ < 0) editor_.update();
 
 	const bool mouse_held = QApplication::mouseButtons() & Qt::LeftButton;
+	update_grid(mouse_held);
+	update_preview();
+	if (view_ == ROAD_VIEW_TERRAIN) update_terrain(mouse_held);
+	draw();
+}
+
+void RoadBuilder::update_grid(bool mouse_held)
+{
 	// Not while a button is held: the point may be in the hands of the manipulator.
 	if (!mouse_held)
 		align_points();
 
 	// With "snap after release" on, the road is not put on the ground while it is
 	// changed with the mouse held, only when the button is let go.
-	if (snapshot() != grid_state_)
+	QByteArray filter;
+	if (snapshot(false, &filter) != grid_state_)
 	{
 		rebuild_grid(!(snap_after_release_ && mouse_held));
 		notify_changed();
@@ -3066,10 +2583,13 @@ void RoadBuilder::update()
 	{
 		rebuild_grid();
 		notify_changed();
+	} else if (filter != terrain_filter_state_)
+	{
+		terrain_filter_state_ = filter;
+		terrain_filter_dirty_ = true;
+		if (settings_.output == ROAD_OUTPUT_TERRAIN) update_grid_hashes();
+		notify_changed();
 	}
-	update_preview();
-	update_hidden_pieces();
-	draw();
 }
 
 void RoadBuilder::align_points()
@@ -3100,18 +2620,32 @@ void RoadBuilder::align_points()
 
 void RoadBuilder::draw() const
 {
-	// The curve itself, white.
-	const CurvePolyline curve = buildPolyline(editor_.getPoints(), 24);
-	const Math::vec4 curve_color(1.0f, 1.0f, 1.0f, 0.8f);
-	for (int i = 0; i + 1 < curve.samples.size(); ++i)
-		Visualizer::renderLine3D(curve.samples[i], curve.samples[i + 1], curve_color, 0.0f, false);
+	if (view_ == ROAD_VIEW_GRID || view_ == ROAD_VIEW_MARGIN)
+	{
+		const Math::vec4 border(0.05f, 1.0f, 0.76f, 1.0f);
+		const Math::vec4 stripe(0.05f, 1.0f, 0.76f, 0.45f);
+		for (const auto &line : margin_preview_.hatching)
+			Visualizer::renderLine3D(line.first, line.second, stripe, 0.0f, false);
+		const Math::vec4 section(0.05f, 1.0f, 0.76f, 0.8f);
+		for (const auto &line : margin_preview_.sections)
+			Visualizer::renderLine3D(line.first, line.second, section, 0.0f, false);
+		for (const auto &line : margin_preview_.outline)
+			Visualizer::renderLine3D(line.first, line.second, border, 0.0f, false);
+		// In Grid the road already has orange edges, except for bent meshes.
+		if (view_ == ROAD_VIEW_MARGIN || !bend_.isEmpty())
+			for (const auto &line : margin_preview_.inner_edges)
+				Visualizer::renderLine3D(line.first, line.second, border, 0.0f, false);
+	}
 
+	if (view_ == ROAD_VIEW_TERRAIN && !terrain_dirty_ && settings_.hasTerrainEffect())
+		visible_terrain_.draw();
+	const bool show_grid = view_ != ROAD_VIEW_CURVE && view_ != ROAD_VIEW_MARGIN && view_ != ROAD_VIEW_TERRAIN;
 	// The grid the mesh is going to have: the edges of the road orange, the lines of
 	// the grid along and across it dim blue, the joints of the pieces yellow.
 	const RoadGrid &grid = grid_;
 	// The joints of the copies of a bent mesh, dim blue lines; where it is cut into
 	// pieces, a yellow section.
-	if (view_ != ROAD_VIEW_CURVE && !bend_.isEmpty())
+	if (show_grid && !bend_.isEmpty())
 	{
 		const Math::vec4 copy_color(0.45f, 0.65f, 0.9f, 0.8f);
 		const Math::vec4 joint_color(1.0f, 0.9f, 0.2f, 1.0f);
@@ -3141,7 +2675,7 @@ void RoadBuilder::draw() const
 	// The grid filled with the vertex colors: every cell in small quads, the color of
 	// each blended from the corners of the cell, as the GPU blends it over the mesh.
 	const bool color_view = view_ >= ROAD_VIEW_COLOR_R && view_ <= ROAD_VIEW_COLOR_RGB;
-	if (color_view && !grid.isEmpty() && grid.colors.size() == grid.vertices.size())
+	if (color_view && !grid.isEmpty() && grid.masks.size() == grid.vertices.size())
 	{
 		const auto shown = [this](const Math::vec4 &c) {
 			switch (view_)
@@ -3170,8 +2704,8 @@ void RoadBuilder::draw() const
 					return this_row + (next_row - this_row) * Math::Scalar(v);
 				};
 				const auto color = [&](double u, double v) {
-					const Math::vec4 this_row = Math::lerp(grid.colors[corners[0]], grid.colors[corners[1]], float(u));
-					const Math::vec4 next_row = Math::lerp(grid.colors[corners[3]], grid.colors[corners[2]], float(u));
+					const Math::vec4 this_row = Math::lerp(grid.masks[corners[0]], grid.masks[corners[1]], float(u));
+					const Math::vec4 next_row = Math::lerp(grid.masks[corners[3]], grid.masks[corners[2]], float(u));
 					return shown(Math::lerp(this_row, next_row, float(v)));
 				};
 				for (int a = 0; a < split; ++a)
@@ -3188,7 +2722,7 @@ void RoadBuilder::draw() const
 		}
 	}
 
-	if (view_ != ROAD_VIEW_CURVE && !grid.isEmpty())
+	if (show_grid && !grid.isEmpty())
 	{
 		const Math::vec4 edge_color(1.0f, 0.55f, 0.1f, 1.0f);
 		const Math::vec4 grid_color(0.45f, 0.65f, 0.9f, 0.55f);
@@ -3222,7 +2756,7 @@ void RoadBuilder::draw() const
 
 	// A point the road keeps to the curve at, while the rest lies on the ground: a
 	// line down to the ground under it shows how high it is.
-	if (settings_.snap_to_ground)
+	if (settings_.snap_to_ground && view_ != ROAD_VIEW_TERRAIN)
 	{
 		const CurvePoints points = editor_.getPoints();
 		const Math::vec4 height_color(0.35f, 0.7f, 1.0f, 0.8f);
@@ -3233,7 +2767,7 @@ void RoadBuilder::draw() const
 			QVector<Math::Vec3> point(1, points.positions[i]);
 			QVector<double> height;
 			ground_heights(point, height);
-			if (!no_ground(height[0]))
+			if (hasGround(height[0]))
 			{
 				Visualizer::renderLine3D(points.positions[i],
 					Math::Vec3(points.positions[i].x, points.positions[i].y, Math::Scalar(height[0])), height_color, 0.0f, false);
@@ -3241,613 +2775,15 @@ void RoadBuilder::draw() const
 		}
 	}
 
+	// Keep the editable curve and its points over every viewport overlay.
+	const CurvePolyline curve = buildPolyline(editor_.getPoints(), CURVE_DRAW_STEPS);
+	const Math::vec4 curve_color = view_ == ROAD_VIEW_TERRAIN
+		? Math::vec4(0.85f, 0.67f, 1.0f, 0.72f) : Math::vec4(1.0f, 1.0f, 1.0f, 0.8f);
+	for (int i = 0; i + 1 < curve.samples.size(); ++i)
+		Visualizer::renderLine3D(curve.samples[i], curve.samples[i + 1], curve_color, 0.0f, false);
+
+	if (capture_layer_ < 0) editor_.drawSubdividePreview(curve, CURVE_DRAW_STEPS, midpoint_normals_);
 	editor_.drawPoints();
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// Bent mesh.
-////////////////////////////////////////////////////////////////////////////////
-bool RoadBuilder::addSelectedBendParts()
-{
-	if (!hasRoad())
-	{
-		report(MSG_WARNING, uiText("Create a road or select an existing one first.", "Сначала создайте дорогу или выделите существующую."));
-		return false;
-	}
-	const QVector<PlaceableAsset> assets = resolveSelectedAssets();
-	if (assets.isEmpty())
-	{
-		report(MSG_WARNING, uiText("Select meshes, nodes or models in the Asset Browser first.",
-			"Сначала выделите меши, ноды или модели в Asset Browser."));
-		return false;
-	}
-
-	RoadSettings settings = settings_;
-	QStringList failed;
-	for (const PlaceableAsset &asset : assets)
-	{
-		RoadBendPart part;
-		part.source = QString::fromUtf8(asset.path.get());
-		part.source_kind = int(asset.kind);
-		part.source_name = QFileInfo(asset.name).completeBaseName();
-		if (!bend_sources_.contains(part.source))
-		{
-			BendSource source;
-			QString error;
-			if (!BendSource::load(asset, source, error))
-			{
-				failed.append(QString::fromUtf8("%1: %2").arg(part.source_name, error));
-				continue;
-			}
-			if (!source.note.isEmpty())
-				failed.append(QString::fromUtf8("%1: %2").arg(part.source_name, source.note));
-			bend_sources_.insert(part.source, source);
-		}
-		settings.bend_parts.append(part);
-	}
-	if (settings.bend_parts.size() != settings_.bend_parts.size())
-		setSettings(settings);
-	report(failed.isEmpty() ? MSG_INFO : MSG_WARNING, failed.join(QLatin1Char('\n')));
-	return failed.isEmpty();
-}
-
-bool RoadBuilder::replaceBendPart(int part, const Vector<UGUID> &guids)
-{
-	if (part < 0 || part >= settings_.bend_parts.size())
-		return false;
-	PlaceableAsset asset;
-	if (!resolveSelection(guids, asset))
-	{
-		report(MSG_WARNING, uiText("That is not a mesh: pick a .mesh, a .node or a model.", "Это не меш: выберите .mesh, .node или модель."));
-		return false;
-	}
-	RoadSettings settings = settings_;
-	RoadBendPart &bend_part = settings.bend_parts[part];
-	bend_part.source = QString::fromUtf8(asset.path.get());
-	bend_part.source_kind = int(asset.kind);
-	bend_part.source_name = QFileInfo(asset.name).completeBaseName();
-	bend_part.auto_length = true;
-	QString note;
-	if (!bend_sources_.contains(bend_part.source))
-	{
-		BendSource source;
-		QString error;
-		if (!BendSource::load(asset, source, error))
-		{
-			report(MSG_WARNING, QString::fromUtf8("%1: %2").arg(bend_part.source_name, error));
-			return false;
-		}
-		if (!source.note.isEmpty())
-			note = QString::fromUtf8("%1: %2").arg(bend_part.source_name, source.note);
-		bend_sources_.insert(bend_part.source, source);
-	}
-	setSettings(settings);
-	report(note.isEmpty() ? MSG_INFO : MSG_WARNING, note);
-	return true;
-}
-
-void RoadBuilder::removeBendPart(int part)
-{
-	if (part < 0 || part >= settings_.bend_parts.size())
-		return;
-	RoadSettings settings = settings_;
-	settings.bend_parts.removeAt(part);
-	setSettings(settings);
-}
-
-void RoadBuilder::moveBendPart(int part, int offset)
-{
-	const int other = part + offset;
-	if (part < 0 || part >= settings_.bend_parts.size() || other < 0 || other >= settings_.bend_parts.size())
-		return;
-	RoadSettings settings = settings_;
-	settings.bend_parts.swapItemsAt(part, other);
-	setSettings(settings);
-}
-
-void RoadBuilder::clearBendParts()
-{
-	RoadSettings settings = settings_;
-	settings.bend_parts.clear();
-	setSettings(settings);
-}
-
-bool RoadBuilder::showBendPart(int part) const
-{
-	if (part < 0 || part >= settings_.bend_parts.size())
-		return false;
-	PlaceableAsset asset;
-	asset.kind = PlaceableAsset::Kind(settings_.bend_parts[part].source_kind);
-	asset.path = String(settings_.bend_parts[part].source.toUtf8().constData());
-	asset.name = settings_.bend_parts[part].source_name;
-	return showInAssetBrowser(asset);
-}
-
-BendAxes RoadBuilder::bend_axes(int part) const
-{
-	BendAxes axes;
-	axes.forward = settings_.bend_forward;
-	axes.up = settings_.bend_up;
-	axes.scale = settings_.bend_parts[part].scale;
-	return axes;
-}
-
-double RoadBuilder::getBendPartLength(int part) const
-{
-	if (part < 0 || part >= settings_.bend_parts.size())
-		return 0.0;
-	const RoadBendPart &item = settings_.bend_parts[part];
-	if (!item.auto_length)
-		return double(item.length);
-	const auto it = bend_sources_.constFind(item.source);
-	return it == bend_sources_.constEnd() || it->isEmpty() ? 0.0 : double(bendBounds(*it, bend_axes(part)).length());
-}
-
-QString RoadBuilder::getBendError() const
-{
-	// Only of the assets the road still has: a replaced or removed one is not an error.
-	QStringList errors;
-	for (const RoadBendPart &part : settings_.bend_parts)
-	{
-		const QString error = bend_errors_.value(part.source);
-		if (!error.isEmpty() && !errors.contains(error))
-			errors.append(error);
-	}
-	return errors.join(QLatin1Char('\n'));
-}
-
-void RoadBuilder::load_bend_parts()
-{
-	for (const RoadBendPart &part : settings_.bend_parts)
-	{
-		if (part.source.isEmpty() || bend_sources_.contains(part.source) || bend_errors_.contains(part.source))
-			continue;
-		PlaceableAsset asset;
-		asset.kind = PlaceableAsset::Kind(part.source_kind);
-		asset.path = String(part.source.toUtf8().constData());
-		asset.name = part.source_name;
-		BendSource source;
-		QString error;
-		if (BendSource::load(asset, source, error))
-		{
-			if (!source.note.isEmpty())
-				report(MSG_INFO, QString::fromUtf8("%1: %2").arg(part.source_name, source.note));
-			bend_sources_.insert(part.source, source);
-		}
-		else
-			bend_errors_.insert(part.source, QString::fromUtf8("%1: %2").arg(part.source_name, error));
-	}
-}
-
-void RoadBuilder::bend_asset_changed(const char *path)
-{
-	const QString changed = bendSourceFile(path);
-	if (changed.isEmpty())
-		return;
-	// Only the meshes made of that asset; one that could not be loaded is tried again when
-	// its own file changes.
-	bool any = false;
-	for (auto it = bend_sources_.begin(); it != bend_sources_.end();)
-	{
-		if (it->files.contains(changed))
-		{
-			it = bend_sources_.erase(it);
-			any = true;
-		} else
-			++it;
-	}
-	for (auto it = bend_errors_.begin(); it != bend_errors_.end();)
-	{
-		if (bendSourceFile(it.key().toUtf8().constData()) == changed)
-		{
-			it = bend_errors_.erase(it);
-			any = true;
-		} else
-			++it;
-	}
-	if (any)
-	{
-		grid_state_.clear();
-		notify_changed();
-	}
-}
-
-void RoadBuilder::bend_names(QVector<QStringList> &names, QHash<QString, BendSource::Surface> &surfaces) const
-{
-	const QVector<RoadBendPart> &parts = settings_.bend_parts;
-	names = QVector<QStringList>(parts.size());
-	surfaces.clear();
-
-	// What a surface of the result gets: not the geometry.
-	const auto settings_of = [](const BendSource::Surface &surface) {
-		BendSource::Surface info;
-		info.material = surface.material;
-		info.min_visible = surface.min_visible;
-		info.max_visible = surface.max_visible;
-		info.min_fade = surface.min_fade;
-		info.max_fade = surface.max_fade;
-		info.viewport_mask = surface.viewport_mask;
-		info.shadow_mask = surface.shadow_mask;
-		info.cast_shadow = surface.cast_shadow;
-		info.cast_world_shadow = surface.cast_world_shadow;
-		return info;
-	};
-
-	// Merged: the pattern meshes are looked through first, so that a merged surface
-	// takes its settings from the first mesh of the pattern that has its material.
-	QVector<int> order;
-	for (int k = 0; k < parts.size(); ++k)
-	{
-		if (parts[k].role == ROAD_BEND_PATTERN)
-			order.append(k);
-	}
-	for (int k = 0; k < parts.size(); ++k)
-	{
-		if (parts[k].role != ROAD_BEND_PATTERN)
-			order.append(k);
-	}
-
-	QStringList sources;
-	QHash<QString, QString> merged;
-	QSet<QString> used;
-	for (int k : order)
-	{
-		const auto source = bend_sources_.constFind(parts[k].source);
-		if (source == bend_sources_.constEnd())
-			continue;
-		if (!sources.contains(parts[k].source))
-			sources.append(parts[k].source);
-		for (const BendSource::Surface &surface : source->surfaces)
-		{
-			QString name;
-			if (settings_.bend_merge_materials)
-			{
-				// One surface per material, per LOD level and for the shadow LOD.
-				const int lod = qMax(surface.lod, 0);
-				const QString key = QString::fromUtf8(surface.material.makeString().get()) + QLatin1Char('|')
-					+ QString::number(lod) + QLatin1Char('|') + QString::number(int(surface.shadow_lod));
-				name = merged.value(key);
-				if (name.isEmpty())
-				{
-					// The name of the .mat file of the project; a material that has no such
-					// file of its own (made by the import of a model: its file is named by a
-					// GUID) - the name of the surface without its LOD.
-					static const QRegularExpression lod_suffix(QString::fromUtf8("_(shadow_?)?lod_?\\d*$"),
-						QRegularExpression::CaseInsensitiveOption);
-					static const QRegularExpression hash_name(QString::fromUtf8("^[0-9a-f]{32,}$"),
-						QRegularExpression::CaseInsensitiveOption);
-					QString base = surface.name;
-					base.remove(lod_suffix);
-					if (const MaterialPtr material = Materials::findMaterialByGUID(surface.material))
-					{
-						const UGUID file = material->getFileGUID();
-						const QString path = file.isValid() ? QString::fromUtf8(FileSystem::getVirtualPath(file).get()) : QString();
-						const QString file_name = QFileInfo(path).completeBaseName();
-						if (!file_name.isEmpty() && !hash_name.match(file_name).hasMatch() && !path.contains(QLatin1String(".runtimes")))
-							base = file_name;
-						else if (base.isEmpty() && material->getManualName())
-							base = QString::fromUtf8(material->getManualName());
-					}
-					if (base.isEmpty())
-						base = QString::fromUtf8("material");
-					if (surface.shadow_lod)
-						base += QString::fromUtf8("_shadow_lod");
-					else if (surface.lod >= 0)
-						base += QString::fromUtf8("_lod%1").arg(surface.lod);
-					name = base;
-					for (int n = 2; used.contains(name); ++n)
-						name = QString::fromUtf8("%1_%2").arg(base).arg(n);
-					used.insert(name);
-					merged.insert(key, name);
-					surfaces.insert(name, settings_of(surface));
-				}
-			} else
-			{
-				// Apart: the surfaces of different assets may be named the same, so every
-				// asset adds its number among the different assets of the list.
-				name = QString::fromUtf8("m%1_").arg(sources.indexOf(parts[k].source)) + surface.name;
-				surfaces.insert(name, settings_of(surface));
-			}
-			names[k].append(name);
-		}
-	}
-}
-
-QHash<QString, BendSource::Surface> RoadBuilder::bend_surfaces() const
-{
-	QVector<QStringList> names;
-	QHash<QString, BendSource::Surface> surfaces;
-	bend_names(names, surfaces);
-	return surfaces;
-}
-
-void RoadBuilder::apply_bend_materials(const ObjectPtr &object, const PieceState *keep) const
-{
-	if (!object)
-		return;
-	const QHash<QString, BendSource::Surface> surfaces = bend_surfaces();
-	for (int surface = 0; surface < object->getNumSurfaces(); ++surface)
-	{
-		if (keep)
-		{
-			if (const PieceState::Surface *settings = keep->surface(object->getSurfaceName(surface)))
-			{
-				PieceState::putSurface(object, surface, *settings);
-				PieceState::putExtras(object, surface, *settings);
-				continue;
-			}
-		}
-		const auto it = surfaces.constFind(QString::fromUtf8(object->getSurfaceName(surface)));
-		if (it != surfaces.constEnd())
-			applySurface(object, surface, *it);
-	}
-}
-
-void RoadBuilder::add_bend_copies(int first, int end, const Math::Vec3 &pivot, const MeshPtr &mesh) const
-{
-	const auto frame = [this](double distance) { return bend_frame(distance); };
-	QVector<QStringList> names;
-	QHash<QString, BendSource::Surface> surfaces;
-	bend_names(names, surfaces);
-	QHash<int, BendBounds> bounds;
-	for (int c = first; c < end; ++c)
-	{
-		const RoadBendCopy &copy = bend_.copies[c];
-		const auto source = bend_sources_.constFind(settings_.bend_parts[copy.part].source);
-		if (source == bend_sources_.constEnd())
-			continue;
-		if (!bounds.contains(copy.part))
-			bounds.insert(copy.part, bendBounds(*source, bend_axes(copy.part)));
-		bendCopy(*source, bend_axes(copy.part), bounds.value(copy.part), names[copy.part], copy.start, copy.fit, frame,
-			pivot, mesh, settings_.bend_mesh_angle);
-	}
-}
-
-void RoadBuilder::rebuild_bend(const CurvePoints &points, const QVector<double> &widths, const QVector<int> &point_samples,
-	const QVector<Math::Vec3> &samples, const QVector<double> &distances)
-{
-	load_bend_parts();
-
-	RoadBend &bend = bend_;
-	bend.samples = samples;
-	bend.distances = distances;
-	bend.point_samples = point_samples;
-	bend.rolls = points.rolls;
-	bend.widths = widths;
-	bend.roll = double(settings_.roll);
-	bend.length = distances.last();
-
-	// The way the curve goes at every sample: between the pieces of the polyline on
-	// both sides of it, so that the copies turn smoothly. A closed curve goes on past
-	// its end to its start.
-	const int count = int(samples.size());
-	bend.tangents.resize(count);
-	for (int k = 0; k < count; ++k)
-	{
-		int previous = k - 1;
-		int next = k + 1;
-		if (points.closed)
-		{
-			if (previous < 0)
-				previous = count - 2;
-			if (next >= count)
-				next = 1;
-		} else
-		{
-			previous = qMax(previous, 0);
-			next = qMin(next, count - 1);
-		}
-		Math::Vec3 way = unitOrZero(samples[next] - samples[previous]);
-		if (Math::length2(way) == 0.0)
-			way = k > 0 ? Math::Vec3(bend.tangents[k - 1]) : Math::Vec3(0.0, 1.0, 0.0);
-		bend.tangents[k] = Math::vec3(way);
-	}
-
-	// The lengths and the bounds of the meshes, measured once: every copy takes them.
-	QVector<double> part_lengths(settings_.bend_parts.size(), 0.0);
-	QVector<BendBounds> part_bounds(settings_.bend_parts.size());
-	for (int k = 0; k < settings_.bend_parts.size(); ++k)
-	{
-		const auto source = bend_sources_.constFind(settings_.bend_parts[k].source);
-		if (source == bend_sources_.constEnd())
-			continue;
-		part_bounds[k] = bendBounds(*source, bend_axes(k));
-		part_lengths[k] = settings_.bend_parts[k].auto_length ? double(part_bounds[k].length()) : double(settings_.bend_parts[k].length);
-	}
-
-	// The meshes that are loaded: the pattern ones in order, the first start and the
-	// first end (a closed curve has no ends). Nothing without a pattern.
-	QVector<int> pattern;
-	int start = -1;
-	int end = -1;
-	for (int k = 0; k < settings_.bend_parts.size(); ++k)
-	{
-		const RoadBendPart &part = settings_.bend_parts[k];
-		if (!bend_sources_.contains(part.source))
-			continue;
-		// A pattern mesh as many times in a row as its count.
-		if (part.role == ROAD_BEND_PATTERN)
-		{
-			for (int n = 0; n < part.count; ++n)
-				pattern.append(k);
-		}
-		else if (part.role == ROAD_BEND_START && start < 0 && !points.closed)
-			start = k;
-		else if (part.role == ROAD_BEND_END && end < 0 && !points.closed)
-			end = k;
-	}
-	if (pattern.isEmpty())
-		return;
-	double cycle = 0.0;
-	for (int k : pattern)
-		cycle += part_lengths[k];
-	if (cycle < 1e-4)
-	{
-		report(MSG_WARNING, uiText("The pattern takes no length of the curve: set the lengths of its meshes.",
-			"Паттерн не занимает длины кривой: задайте длины его мешей."));
-		return;
-	}
-
-	// The start and the end take their lengths at the ends of the curve; the pattern
-	// is repeated between them as many times as fits best, and then all of it is
-	// stretched or squeezed a little to fill the curve exactly. A curve too short for
-	// them gets one mesh of the pattern, everything squeezed together.
-	const double start_length = start >= 0 ? part_lengths[start] : 0.0;
-	const double end_length = end >= 0 ? part_lengths[end] : 0.0;
-	const double middle = bend.length - start_length - end_length;
-	QVector<int> sequence;
-	double nominal = 0.0;
-	for (int i = 0; sequence.size() < MAX_BEND_COPIES; ++i)
-	{
-		const int k = pattern[i % pattern.size()];
-		const double length = part_lengths[k];
-		if (!sequence.isEmpty() && nominal + length * 0.5 > middle)
-			break;
-		sequence.append(k);
-		nominal += length;
-	}
-	double ends_fit = 1.0;
-	double middle_fit = nominal > 1e-9 ? middle / nominal : 1.0;
-	if (middle < part_lengths[pattern.first()] * 0.5)
-	{
-		ends_fit = bend.length / (start_length + end_length + nominal);
-		middle_fit = ends_fit;
-	}
-
-	qint64 triangles = 0;
-	double position = 0.0;
-	const auto add = [&](int k, double fit) {
-		const double length = part_lengths[k] * fit;
-		bend.copies.append(RoadBendCopy{k, position, length, fit});
-		position += length;
-		triangles += bend_sources_.value(settings_.bend_parts[k].source).numTriangles();
-	};
-	if (start >= 0)
-		add(start, ends_fit);
-	for (int k : sequence)
-		add(k, middle_fit);
-	if (end >= 0)
-		add(end, ends_fit);
-	// Mesh Angle cuts the copies where the curve turns: their share of its turn adds the
-	// triangles of the cuts.
-	if (settings_.bend_mesh_angle > 0.0f && bend.length > 1e-9)
-	{
-		double turn = 0.0;
-		for (int i = 0; i + 1 < bend.tangents.size(); ++i)
-		{
-			const double cosine = qBound(-1.0, double(Math::dot(bend.tangents[i], bend.tangents[i + 1])), 1.0);
-			turn += std::acos(cosine) * Math::Consts::RAD2DEG_D;
-		}
-		QHash<int, QPair<int, double>> by_part;
-		for (const RoadBendCopy &copy : bend.copies)
-		{
-			by_part[copy.part].first += 1;
-			by_part[copy.part].second += copy.length;
-		}
-		triangles = 0;
-		for (auto it = by_part.constBegin(); it != by_part.constEnd(); ++it)
-		{
-			const int k = it.key();
-			triangles += bentTriangles(bend_sources_.value(settings_.bend_parts[k].source), bend_axes(k), it.value().first,
-				turn * it.value().second / bend.length, settings_.bend_mesh_angle);
-		}
-	}
-	if (triangles > MAX_BEND_TRIANGLES)
-	{
-		bend.copies.clear();
-		report(MSG_WARNING, uiText("The copies of the meshes would have more than %1 triangles: make the pattern longer, the curve shorter or Mesh Angle larger.",
-			"У копий мешей было бы больше %1 треугольников: сделайте паттерн длиннее, кривую короче или «Угол меша» больше.").arg(MAX_BEND_TRIANGLES));
-		return;
-	}
-	bend.pattern_copies = int(sequence.size());
-	bend.pattern_fit = middle_fit;
-	bend.triangles = int(triangles);
-	bool first_bounds = true;
-	for (const RoadBendCopy &copy : bend.copies)
-	{
-		const BendBounds &bounds = part_bounds[copy.part];
-		bend.right_extent = qMax(bend.right_extent, double(bounds.right_max));
-		bend.left_extent = qMax(bend.left_extent, -double(bounds.right_min));
-		bend.up_min = first_bounds ? double(bounds.up_min) : qMin(bend.up_min, double(bounds.up_min));
-		bend.up_max = first_bounds ? double(bounds.up_max) : qMax(bend.up_max, double(bounds.up_max));
-		first_bounds = false;
-	}
-
-	// Pieces of whole copies, none longer than piece_length (but at least one copy).
-	double piece = 0.0;
-	for (int c = 0; c < bend.copies.size(); ++c)
-	{
-		if (c == 0 || (settings_.piece_length > 0.0f && piece + bend.copies[c].length > double(settings_.piece_length) + 1e-6))
-		{
-			bend.piece_starts.append(c);
-			piece = 0.0;
-		}
-		piece += bend.copies[c].length;
-	}
-}
-
-BendFrame RoadBuilder::bend_frame(double distance) const
-{
-	const RoadBend &bend = bend_;
-	BendFrame frame;
-	const int count = int(bend.samples.size());
-	if (count < 2)
-		return frame;
-
-	distance = Math::clamp(distance, 0.0, bend.length);
-	int k = int(std::upper_bound(bend.distances.begin(), bend.distances.end(), distance) - bend.distances.begin()) - 1;
-	k = qBound(0, k, count - 2);
-	const double piece = bend.distances[k + 1] - bend.distances[k];
-	const double t = piece > 1e-12 ? Math::clamp((distance - bend.distances[k]) / piece, 0.0, 1.0) : 0.0;
-	frame.position = bend.samples[k] + (bend.samples[k + 1] - bend.samples[k]) * Math::Scalar(t);
-	Math::vec3 forward = bend.tangents[k] + (bend.tangents[k + 1] - bend.tangents[k]) * float(t);
-	forward = Math::length2(forward) > 1e-12f ? Math::normalize(forward) : Math::vec3(0.0f, 1.0f, 0.0f);
-
-	// The roll and the width go from one point of the curve to the next one smoothly,
-	// as on a road.
-	const int spans = int(bend.point_samples.size()) - 1;
-	int span = int(std::upper_bound(bend.point_samples.begin(), bend.point_samples.end(), k) - bend.point_samples.begin()) - 1;
-	span = qBound(0, span, qMax(spans - 1, 0));
-	const int points = int(bend.rolls.size());
-	const int next = (span + 1) % qMax(points, 1);
-	const double span_start = bend.distances[bend.point_samples[span]];
-	const double span_length = bend.distances[bend.point_samples[span + 1]] - span_start;
-	const double f = span_length > 1e-9 ? Math::clamp((distance - span_start) / span_length, 0.0, 1.0) : 0.0;
-	const double smooth = f * f * (3.0 - 2.0 * f);
-	const double roll = (bend.rolls[span] + (bend.rolls[next] - bend.rolls[span]) * smooth + bend.roll) * Math::Consts::DEG2RAD_D;
-	frame.width = float(bend.widths[span] + (bend.widths[next] - bend.widths[span]) * smooth);
-	if (span_length > 1e-9 && f > 0.0 && f < 1.0)
-		frame.width_slope = float((bend.widths[next] - bend.widths[span]) * 6.0 * f * (1.0 - f) / span_length);
-
-	// Right is level, up leans with the slope of the curve; then both turn by the roll,
-	// the right side down for a positive one.
-	Math::vec3 right(forward.y, -forward.x, 0.0f);
-	right = Math::length2(right) > 1e-12f ? Math::normalize(right) : Math::vec3(1.0f, 0.0f, 0.0f);
-	const Math::vec3 up = Math::normalize(Math::cross(right, forward));
-	const float c = float(std::cos(roll));
-	const float s = float(std::sin(roll));
-	frame.forward = forward;
-	frame.right = right * c - up * s;
-	frame.up = up * c + right * s;
-	return frame;
-}
-
-MeshPtr RoadBuilder::bend_mesh(int first_copy, int end_copy, Math::Vec3 &pivot) const
-{
-	// The piece is put where the middle of its curve is.
-	const double start = bend_.copies[first_copy].start;
-	const double end = bend_.copies[end_copy - 1].start + bend_.copies[end_copy - 1].length;
-	pivot = bend_frame((start + end) * 0.5).position;
-
-	MeshPtr mesh = Mesh::create();
-	add_bend_copies(first_copy, end_copy, pivot, mesh);
-	for (int surface = 0; surface < mesh->getNumSurfaces(); ++surface)
-	{
-		mesh->createTangents(surface);
-		mesh->createBounds(surface);
-		mesh->createCollisionData(surface);
-	}
-	return mesh;
 }
 
 void RoadBuilder::update_preview()
@@ -3855,7 +2791,9 @@ void RoadBuilder::update_preview()
 	// Shown while the road is not generated as it is now: the pieces that are there show
 	// it once they are up to date.
 	const bool bent = settings_.output == ROAD_OUTPUT_BENT;
-	const bool decal = settings_.output == ROAD_OUTPUT_DECAL;
+	const bool decal = isDecalOutput(settings_.output);
+	// Terrain is an overlay. Keep the live road visible while its height
+	// samples wait for the point drag to finish.
 	bool show = active_ && hasRoad() && (bent ? !bend_.isEmpty() : !grid_.isEmpty());
 	if (show && getNumPieces() > 0)
 		show = !is_up_to_date();
@@ -4017,26 +2955,18 @@ void RoadBuilder::setHideOutdated(bool hide)
 
 void RoadBuilder::update_hidden_pieces()
 {
+	if (!active_ || !hasRoad()) return;
 	// The preview and the old pieces would overlap. Pieces of a bent mesh while the road
 	// is made into a grid mesh or decals are not what the road is now, they only confuse:
 	// they are hidden whatever "Hide Outdated Mesh" is.
 	const NodePtr holder = mesh_node();
 	const bool bent_pieces = settings_.output != ROAD_OUTPUT_BENT && dataString(root_, KIND_DATA).startsWith(QLatin1String("bent"));
 	if (!holder || holder->getNumChildren() == 0 || (!bent_pieces && (!hide_outdated_ || is_up_to_date())))
-	{
-		show_hidden_pieces();
 		return;
-	}
-	// Not an undo step: the pieces only get out of the way while the road is edited.
 	for (int i = 0, num = holder->getNumChildren(); i < num; ++i)
 	{
 		const NodePtr piece = holder->getChild(i);
-		if (is_piece(piece) && piece->isEnabled())
-		{
-			piece->setEnabled(false);
-			piece->setData(HIDDEN_DATA, "1");
-			hidden_pieces_.append(piece->getID());
-		}
+		if (is_piece(piece)) hidden_pieces_.hide(piece);
 	}
 }
 
@@ -4051,11 +2981,7 @@ void RoadBuilder::show_hidden_pieces()
 			piece->removeData(HIDDEN_DATA);
 		}
 	};
-	for (int id : hidden_pieces_)
-		show(World::getNodeByID(id));
-	hidden_pieces_.clear();
-	// Also the pieces hidden by the tool that it does not know: of a copy of the road
-	// made by the editor while they were hidden.
+	hidden_pieces_.restore();
 	if (const NodePtr holder = hasRoad() ? mesh_node() : NodePtr())
 	{
 		for (int i = 0, num = holder->getNumChildren(); i < num; ++i)

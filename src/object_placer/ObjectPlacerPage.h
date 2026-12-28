@@ -23,6 +23,7 @@ namespace ArtistTool
 {
 
 class SurfaceFilterButton;
+enum class ShapeDiagram;
 
 // "Object Placer" tool page: the surface filter, the asset picked in the Asset
 // Browser, the placement parameters (laid out like the Objects settings of the
@@ -33,7 +34,7 @@ public:
 	explicit ObjectPlacerPage(QWidget *parent = nullptr);
 	~ObjectPlacerPage() override;
 
-	// Turns click-to-place off.
+	// Cancels pending placement during plugin shutdown.
 	void stop();
 	// Puts the "Place on" filter back to its default; done when the tool window is
 	// closed.
@@ -76,12 +77,12 @@ private:
 	QDoubleSpinBox *make_spin_box(double minimum, double maximum, double step, int decimals,
 		const QString &tooltip);
 	QWidget *make_axis_cell(QWidget *field, QWidget *extra, int axis) const;
-	Vec3Range add_vec3_range(QGridLayout *grid, const QString &label, double minimum, double maximum,
+	Vec3Range add_vec3_range(QGridLayout *grid, const QString &label, ShapeDiagram diagram, double minimum, double maximum,
 		double step, int decimals, const QString &tooltip, const Unigine::Math::vec3 &default_min,
 		const Unigine::Math::vec3 &default_max);
 	QWidget *make_dial(QDial *&dial, const QString &caption, const QString &tooltip);
 	QWidget *make_angle_cell(QDial *&min_dial, QDial *&max_dial, int axis, const QString &tooltip);
-	AngleRange add_angle_range(QGridLayout *grid, const QString &label, const QString &tooltip,
+	AngleRange add_angle_range(QGridLayout *grid, const QString &label, ShapeDiagram diagram, const QString &tooltip,
 		const Unigine::Math::vec3 &default_min, const Unigine::Math::vec3 &default_max);
 
 	void load_settings();
@@ -100,7 +101,6 @@ private:
 	void set_up_axis(PlacerOptions::UpAxis axis);
 	void apply_options();
 	void refresh();
-	void reset_filter();
 	void use_selected_as_parent();
 
 	Localization loc_;

@@ -1,4 +1,5 @@
 #include "ObjectPlacerPage.h"
+#include "ShapeDiagram.h"
 #include "SurfaceFilterButton.h"
 #include "UiHelpers.h"
 
@@ -10,7 +11,6 @@
 #include <QDial>
 #include <QDoubleSpinBox>
 #include <QEvent>
-#include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -18,13 +18,11 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
-#include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QStringList>
 #include <QToolButton>
 #include <QVBoxLayout>
-#include <QWheelEvent>
 
 #include <array>
 
@@ -42,8 +40,6 @@ const char SETTINGS_ORGANIZATION[] = "zloy_pingvin";
 const char SETTINGS_APPLICATION[] = "artist_tool";
 const char SETTINGS_GROUP[] = "object_placer";
 
-// X - red, Y - green, Z - blue, the same as the axes in the editor.
-const char *const AXIS_COLORS[3] = {"#e05a5a", "#6cc06c", "#5a8ce0"};
 const char *const AXIS_NAMES[3] = {"X", "Y", "Z"};
 const char *const AXIS_KEYS[3] = {"_x", "_y", "_z"};
 
@@ -78,7 +74,7 @@ struct UpAxisName
 {
 	PlacerOptions::UpAxis axis;
 	const char *name;
-	// Index into AXIS_COLORS.
+	// Index for the shared axis colours.
 	int color;
 };
 
@@ -91,21 +87,10 @@ const UpAxisName UP_AXES[] = {
 	{PlacerOptions::UP_AXIS_Z_NEGATIVE, "Z-", 2},
 };
 
-// The icons are shared with the other tool pages, see UiHelpers.
-QIcon make_reset_icon(const QColor &)
-{
-	return makeResetIcon();
-}
-
 // An empty row that visually separates blocks of parameters.
 void add_gap(QGridLayout *grid, int height)
 {
 	grid->addItem(new QSpacerItem(0, height, QSizePolicy::Minimum, QSizePolicy::Fixed), grid->rowCount(), 0);
-}
-
-QColor icon_color()
-{
-	return iconColor();
 }
 
 } // namespace
@@ -142,42 +127,18 @@ ObjectPlacerPage::~ObjectPlacerPage()
 
 void ObjectPlacerPage::stop()
 {
-	placer_->setEnabled(false);
-}
-
-void ObjectPlacerPage::resetFilter()
-{
-	reset_filter();
+	placer_->shutdown();
 }
 
 void ObjectPlacerPage::hideEvent(QHideEvent *event)
 {
-	stop();
+	placer_->setEnabled(false);
 	QWidget::hideEvent(event);
 }
 
 bool ObjectPlacerPage::eventFilter(QObject *watched, QEvent *event)
 {
-	if (event->type() == QEvent::Wheel)
-	{
-		const QWidget *widget = qobject_cast<QWidget *>(watched);
-		if (widget && !widget->hasFocus())
-		{
-			event->ignore();
-			return true;
-		}
-
-		// One wheel notch turns a dial by exactly one degree (Qt would turn it by
-		// several, as many as the system scrolls lines per notch).
-		if (QDial *dial = qobject_cast<QDial *>(watched))
-		{
-			const int delta = static_cast<QWheelEvent *>(event)->angleDelta().y();
-			if (delta != 0)
-				dial->setValue(dial->value() + (delta > 0 ? 1 : -1));
-			event->accept();
-			return true;
-		}
-	}
+	if (filterFieldEvent(watched, event)) return true;
 	return QWidget::eventFilter(watched, event);
 }
 
@@ -185,18 +146,7 @@ void ObjectPlacerPage::build_ui()
 {
 	const PlacerOptions defaults;
 
-	QVBoxLayout *page_layout = new QVBoxLayout(this);
-	page_layout->setContentsMargins(0, 0, 0, 0);
-
-	// The page is taller than a docked window usually is.
-	QScrollArea *scroll = new QScrollArea;
-	scroll->setFrameShape(QFrame::NoFrame);
-	scroll->setWidgetResizable(true);
-	page_layout->addWidget(scroll);
-
-	QWidget *content = new QWidget;
-	scroll->setWidget(content);
-	QVBoxLayout *layout = new QVBoxLayout(content);
+	QVBoxLayout *layout = makeScrollablePage(this);
 
 	QLabel *description = new QLabel(uiText(
 		"Places objects by clicking in the viewport. Select a mesh or a node in the Asset "
@@ -235,10 +185,7 @@ void ObjectPlacerPage::build_ui()
 	source_->setExclusive(true);
 	QHBoxLayout *source_layout = new QHBoxLayout;
 	source_layout->setSpacing(3);
-	// The buttons of the Place and Parent rows look the same and are of one size:
-	// an icon of the editor and a caption.
-	QVector<QToolButton *> object_buttons;
-	const auto make_object_button = [&object_buttons](const QString &text, const char *icon, const QString &tooltip) {
+	const auto make_object_button = [](const QString &text, const char *icon, const QString &tooltip) {
 		QToolButton *button = new QToolButton;
 		button->setText(text);
 		button->setIcon(QIcon(QString::fromUtf8(icon)));
@@ -246,8 +193,9 @@ void ObjectPlacerPage::build_ui()
 		button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setToolTip(tooltip);
-		button->setStyleSheet(choiceButtonStyle());
-		object_buttons.append(button);
+		// Let the layout use the current styled size hint after docking.
+		button->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+		button->setMinimumHeight(28);
 		return button;
 	};
 
@@ -266,6 +214,7 @@ void ObjectPlacerPage::build_ui()
 	asset_title_ = new QLabel(uiText("Asset", "Ассет"));
 	object_layout->addWidget(asset_title_, ROW_ASSET, 0);
 	asset_label_ = new QLabel;
+	asset_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 	asset_label_->setWordWrap(true);
 	asset_label_->setToolTip(loc_.tip(
 		"The object that will be placed - the last one selected in the Asset Browser:\n"
@@ -280,6 +229,8 @@ void ObjectPlacerPage::build_ui()
 
 	object_layout->addWidget(new QLabel(uiText("Parent", "Родитель")), ROW_PARENT, 0);
 	parent_label_ = new QLabel;
+	parent_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	parent_label_->setWordWrap(true);
 	parent_label_->setToolTip(loc_.tip(
 		"Placed objects become children of this node. World root - they are added to the "
 		"end of the World Hierarchy.",
@@ -298,13 +249,6 @@ void ObjectPlacerPage::build_ui()
 		"Place objects into the world root again.",
 		"Снова размещать объекты в корень мира."));
 	object_layout->addWidget(parent_clear_button_, ROW_PARENT, 3);
-
-	// One size for the four of them: that of the widest one.
-	QSize object_button_size;
-	for (QToolButton *button : object_buttons)
-		object_button_size = object_button_size.expandedTo(button->sizeHint());
-	for (QToolButton *button : object_buttons)
-		button->setFixedSize(object_button_size);
 
 	const QString up_axis_tooltip = loc_.tip(
 		"Which axis of the asset points away from the surface.\n"
@@ -326,18 +270,14 @@ void ObjectPlacerPage::build_ui()
 	up_axis_layout->setSpacing(3);
 	for (const UpAxisName &axis : UP_AXES)
 	{
-		const QString color = QString::fromUtf8(AXIS_COLORS[axis.color]);
+		const QString color = axisColor(axis.color);
 
 		QToolButton *button = new QToolButton;
 		button->setText(QString::fromUtf8(axis.name));
 		button->setCheckable(true);
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setToolTip(up_axis_tooltip);
-		button->setStyleSheet(QString::fromUtf8(
-			"QToolButton { color: %1; font-weight: bold; background-color: #3b3e43;"
-			" border: 1px solid #5a5d63; border-radius: 3px; padding: 3px 0px; min-width: 34px; }"
-			"QToolButton:hover { background-color: #4b4e54; }"
-			"QToolButton:checked { color: #1c1c1c; background-color: %1; border-color: %1; }").arg(color));
+		button->setStyleSheet(toggleButtonStyle(color, color, 34));
 		up_axis_->addButton(button, int(axis.axis));
 		up_axis_layout->addWidget(button);
 	}
@@ -378,8 +318,8 @@ void ObjectPlacerPage::build_ui()
 
 	// Local parameters first, then the world ones; the groups are kept apart,
 	// otherwise the fields merge into one wall of columns.
-	const int group_gap = 14;
-	const int block_gap = 6;
+	const int group_gap = 10;
+	const int block_gap = 4;
 
 	// One value for all objects, like Offset of the editor's Snap to Surface.
 	add_gap(placement_layout, block_gap);
@@ -397,8 +337,10 @@ void ObjectPlacerPage::build_ui()
 		"[[Local Offset|«Локальный сдвиг»]].");
 	const int surface_offset_row = placement_layout->rowCount();
 	QLabel *surface_offset_label = new QLabel(uiText("Offset From Surface", "Отступ от поверхности"));
-	surface_offset_label->setToolTip(surface_offset_tooltip);
-	placement_layout->addWidget(surface_offset_label, surface_offset_row, COLUMN_LABEL, 1, 2);
+	surface_offset_label->setWordWrap(true);
+	auto *surface_caption = shape_label(surface_offset_label, ShapeDiagram::SurfaceOffset);
+	surface_caption->setToolTip(surface_offset_tooltip);
+	placement_layout->addWidget(surface_caption, surface_offset_row, COLUMN_LABEL, 1, 2);
 	surface_offset_ = make_spin_box(-100000.0, 100000.0, 0.1, 3, surface_offset_tooltip);
 	placement_layout->addWidget(surface_offset_, surface_offset_row, COLUMN_X, 1, COLUMN_RESET - COLUMN_X);
 	placement_layout->addWidget(make_reset_button([this, defaults]() {
@@ -406,7 +348,7 @@ void ObjectPlacerPage::build_ui()
 	}), surface_offset_row, COLUMN_RESET);
 
 	add_gap(placement_layout, group_gap);
-	local_offset_ = add_vec3_range(placement_layout, uiText("Local Offset", "Локальный сдвиг"),
+	local_offset_ = add_vec3_range(placement_layout, uiText("Local Offset", "Локальный сдвиг"), ShapeDiagram::LocalOffset,
 		-100000.0, 100000.0, 0.1, 3, loc_.tip(
 			"Shift of the object relative to the surface, in units: Z - away from the "
 			"surface (negative - into it), X and Y - along it.",
@@ -421,7 +363,7 @@ void ObjectPlacerPage::build_ui()
 		"шаг один градус. От -180 до 180: [[Min|Мин]] -180 и [[Max|Макс]] 180 - любое направление.");
 
 	add_gap(placement_layout, block_gap);
-	local_rotation_ = add_angle_range(placement_layout, uiText("Local Rotation", "Локальный поворот"), loc_.tip(
+	local_rotation_ = add_angle_range(placement_layout, uiText("Local Rotation", "Локальный поворот"), ShapeDiagram::LocalRotation, loc_.tip(
 			"Rotation of the object relative to the surface, in degrees. Z - the turn around "
 			"the axis looking away from the surface.",
 			"Поворот объекта относительно поверхности, в градусах. Z - разворот вокруг оси, "
@@ -429,7 +371,7 @@ void ObjectPlacerPage::build_ui()
 		defaults.local_rotation_min, defaults.local_rotation_max);
 
 	add_gap(placement_layout, group_gap);
-	world_offset_ = add_vec3_range(placement_layout, uiText("World Offset", "Мировой сдвиг"),
+	world_offset_ = add_vec3_range(placement_layout, uiText("World Offset", "Мировой сдвиг"), ShapeDiagram::WorldOffset,
 		-100000.0, 100000.0, 0.1, 3, loc_.tip(
 			"Shift of the object along the world axes, in units. Z - straight up, whatever "
 			"the slope of the surface.",
@@ -438,7 +380,7 @@ void ObjectPlacerPage::build_ui()
 		defaults.world_offset_min, defaults.world_offset_max);
 
 	add_gap(placement_layout, block_gap);
-	world_rotation_ = add_angle_range(placement_layout, uiText("World Rotation", "Мировой поворот"), loc_.tip(
+	world_rotation_ = add_angle_range(placement_layout, uiText("World Rotation", "Мировой поворот"), ShapeDiagram::WorldRotation, loc_.tip(
 			"Rotation of the object around the world axes, in degrees. Applied after the "
 			"orientation to the surface.",
 			"Поворот объекта вокруг мировых осей, в градусах. Применяется после "
@@ -450,7 +392,7 @@ void ObjectPlacerPage::build_ui()
 		"Size of the object, the same along all axes. 1 - the original size.",
 		"Размер объекта, одинаковый по всем осям. 1 - исходный размер.") + random_hint;
 	const int scale_row = placement_layout->rowCount();
-	QLabel *scale_label = new QLabel(uiText("Scale", "Масштаб"));
+	auto *scale_label = shape_label(uiText("Scale", "Масштаб"), ShapeDiagram::Scale);
 	scale_label->setToolTip(scale_tooltip);
 	placement_layout->addWidget(scale_label, scale_row, COLUMN_LABEL);
 
@@ -477,18 +419,15 @@ void ObjectPlacerPage::build_ui()
 	// Run.
 	place_button_ = new QPushButton;
 	place_button_->setCheckable(true);
-	place_button_->setMinimumHeight(36);
+	place_button_->setMinimumHeight(32);
 	place_button_->setIcon(QIcon(QString::fromUtf8(":/images/tools/icon_snap_to_surface.png")));
 	place_button_->setIconSize(QSize(24, 24));
 	// The main control of the page: green while it offers to start, red while placing
 	// is on and the button stops it.
-	place_button_->setStyleSheet(QString::fromUtf8(
-		"QPushButton { background-color: #3f9a4a; color: white; border: none; border-radius: 3px;"
-		" font-weight: bold; padding: 5px; }"
-		"QPushButton:hover { background-color: #4bad57; }"
-		"QPushButton:checked { background-color: #c9483b; }"
-		"QPushButton:checked:hover { background-color: #dc5a4c; }"
-		"QPushButton:disabled { background-color: #4a4a4a; color: #8c8c8c; }"));
+	place_button_->setProperty("artistAction", "primary");
+	place_button_->setStyleSheet(QStringLiteral(
+		"QPushButton:enabled:checked { background-color: #974239; border-color: #bc594d; }"
+		"QPushButton:enabled:checked:hover { background-color: #ae4c43; }"));
 	place_button_->setToolTip(loc_.tip(
 		"Turn placing on and off. While it is on, a disc under the mouse shows where the "
 		"object will go, and every left click in the viewport places one object.\n"
@@ -510,24 +449,6 @@ void ObjectPlacerPage::build_ui()
 	layout->addWidget(status_label_);
 
 	// Hotkeys: a collapsible list at the bottom, like in the paint tools of the editor.
-	hotkeys_header_ = new QToolButton;
-	hotkeys_header_->setText(loc_.hotkeys("Hotkeys", "Горячие клавиши"));
-	hotkeys_header_->setCheckable(true);
-	hotkeys_header_->setChecked(true);
-	hotkeys_header_->setArrowType(Qt::DownArrow);
-	hotkeys_header_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-	hotkeys_header_->setAutoRaise(true);
-	hotkeys_header_->setFocusPolicy(Qt::NoFocus);
-	hotkeys_header_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-	QFont header_font = hotkeys_header_->font();
-	header_font.setBold(true);
-	hotkeys_header_->setFont(header_font);
-	hotkeys_header_->setToolTip(loc_.tip(
-		"Keys and mouse actions of the tool. They work in the viewport while placing is on.",
-		"Клавиши и действия мышью для этого инструмента. Работают во вьюпорте, пока "
-		"размещение включено."));
-	layout->addWidget(hotkeys_header_);
-
 	QLabel *hotkeys = new QLabel(loc_.hotkeys(
 		"LMB - Place Object\n"
 		"LMB (Hold) + Mouse Move - Move Object Over Surfaces\n"
@@ -547,7 +468,6 @@ void ObjectPlacerPage::build_ui()
 		"Esc - остановить расстановку\n"
 		"Ctrl + Z - отменить поставленный объект"));
 	hotkeys->setWordWrap(true);
-	hotkeys->setContentsMargins(6, 2, 6, 6);
 	hotkeys->setToolTip(loc_.tip(
 		"LMB - the left mouse button. \"Hold\" - press and do not release.\n"
 		"Moving and rotating a held object need the Move While Button Is Held option "
@@ -555,12 +475,12 @@ void ObjectPlacerPage::build_ui()
 		"[[LMB|ЛКМ]] - левая кнопка мыши. «[[Hold|держать]]» - нажать и не отпускать.\n"
 		"Для перетаскивания и поворота зажатого объекта должна быть включена опция "
 		"Move While Button Is Held (на вкладке Debug, по умолчанию включена)."));
-	layout->addWidget(hotkeys);
-
-	connect(hotkeys_header_, &QToolButton::toggled, hotkeys, [this, hotkeys](bool expanded) {
-		hotkeys_header_->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
-		hotkeys->setVisible(expanded);
-	});
+	hotkeys_header_ = makeFramedSectionHeader(loc_.hotkeys("Hotkeys", "Горячие клавиши"), hotkeys);
+	hotkeys_header_->setToolTip(loc_.tip(
+		"Keys and mouse actions of the tool. They work in the viewport while placing is on.",
+		"Клавиши и действия мышью для этого инструмента. Работают во вьюпорте, пока "
+		"размещение включено."));
+	layout->addLayout(framedSectionLayout(hotkeys_header_, hotkeys));
 
 	layout->addStretch(1);
 
@@ -658,7 +578,7 @@ QToolButton *ObjectPlacerPage::make_reset_button(const std::function<void()> &re
 {
 	QToolButton *button = new QToolButton;
 	button->setAutoRaise(true);
-	button->setIcon(make_reset_icon(icon_color()));
+	button->setIcon(makeResetIcon());
 	button->setIconSize(QSize(16, 16));
 	button->setFixedSize(22, 22);
 	button->setFocusPolicy(Qt::NoFocus);
@@ -674,7 +594,9 @@ QDoubleSpinBox *ObjectPlacerPage::make_spin_box(double minimum, double maximum, 
 	box->setRange(minimum, maximum);
 	box->setSingleStep(step);
 	box->setDecimals(decimals);
-	box->setMinimumWidth(50);
+	// The full signed range is wider than the usual offsets in the three axis columns.
+	box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	box->setMinimumWidth(qMin(64, box->minimumSizeHint().width()));
 	box->setToolTip(tooltip);
 	box->setFocusPolicy(Qt::StrongFocus);
 	box->installEventFilter(this);
@@ -695,7 +617,7 @@ QWidget *ObjectPlacerPage::make_axis_cell(QWidget *field, QWidget *extra, int ax
 	layout->setSpacing(4);
 
 	QLabel *letter = new QLabel(QString::fromUtf8(AXIS_NAMES[axis]));
-	letter->setStyleSheet(QString::fromUtf8("color: %1; font-weight: bold;").arg(QString::fromUtf8(AXIS_COLORS[axis])));
+	letter->setStyleSheet(QStringLiteral("color: %1; font-weight: bold;").arg(axisColor(axis)));
 	layout->addWidget(letter);
 
 	if (extra)
@@ -711,13 +633,10 @@ QWidget *ObjectPlacerPage::make_axis_cell(QWidget *field, QWidget *extra, int ax
 // A dial for an angle from -180 to 180 with its caption and value written under it.
 QWidget *ObjectPlacerPage::make_dial(QDial *&dial, const QString &caption, const QString &tooltip)
 {
-	dial = new QDial;
-	dial->setRange(-180, 180);
-	dial->setSingleStep(1);
-	dial->setPageStep(15);
-	dial->setNotchesVisible(true);
-	dial->setNotchTarget(12.0);
-	dial->setFixedSize(56, 56);
+	dial = makeAngleDial(-180, 180, 0);
+	// Shrink the six dials together before the row can force a wider dock.
+	dial->setMinimumSize(36, 36);
+	dial->setMaximumSize(56, 56);
 	dial->setToolTip(tooltip);
 	dial->setFocusPolicy(Qt::StrongFocus);
 	dial->installEventFilter(this);
@@ -727,7 +646,7 @@ QWidget *ObjectPlacerPage::make_dial(QDial *&dial, const QString &caption, const
 	value->setToolTip(tooltip);
 
 	const auto show_value = [value, caption](int angle) {
-		value->setText(QString::fromUtf8("%1 %2°").arg(caption).arg(angle));
+		value->setText(QString::fromUtf8("%1\n%2°").arg(caption).arg(angle));
 	};
 	show_value(dial->value());
 	connect(dial, &QDial::valueChanged, this, [this, show_value](int angle) {
@@ -736,8 +655,6 @@ QWidget *ObjectPlacerPage::make_dial(QDial *&dial, const QString &caption, const
 	});
 
 	QWidget *cell = new QWidget;
-	// Wide enough for the longest text, "Min -180°", so the row does not jump.
-	cell->setMinimumWidth(qMax(56, value->fontMetrics().horizontalAdvance(uiText("Max -180°", "Макс -180°")) + 2));
 	QVBoxLayout *layout = new QVBoxLayout(cell);
 	layout->setContentsMargins(0, 0, 0, 0);
 	layout->setSpacing(1);
@@ -753,20 +670,22 @@ QWidget *ObjectPlacerPage::make_angle_cell(QDial *&min_dial, QDial *&max_dial, i
 	QHBoxLayout *layout = new QHBoxLayout(dials);
 	layout->setContentsMargins(0, 0, 0, 0);
 	layout->setSpacing(2);
-	layout->addWidget(make_dial(min_dial, uiText("Min", "Мин"), tooltip));
-	layout->addWidget(make_dial(max_dial, uiText("Max", "Макс"), tooltip));
+	layout->addWidget(make_dial(min_dial, uiText("Min", "Мин"), tooltip), 1);
+	layout->addWidget(make_dial(max_dial, uiText("Max", "Макс"), tooltip), 1);
 
 	return make_axis_cell(dials, nullptr, axis);
 }
 
 // Two rows, Min and Max, each with X / Y / Z fields and its own reset button.
 ObjectPlacerPage::Vec3Range ObjectPlacerPage::add_vec3_range(QGridLayout *grid, const QString &label,
-	double minimum, double maximum, double step, int decimals, const QString &tooltip,
+	ShapeDiagram diagram, double minimum, double maximum, double step, int decimals, const QString &tooltip,
 	const Math::vec3 &default_min, const Math::vec3 &default_max)
 {
 	const int row = grid->rowCount();
 
-	QLabel *name = new QLabel(label);
+	auto *text = new QLabel(label);
+	text->setWordWrap(true);
+	auto *name = shape_label(text, diagram);
 	name->setToolTip(tooltip);
 	grid->addWidget(name, row, COLUMN_LABEL, 2, 1);
 	grid->addWidget(new QLabel(uiText("Min", "Мин")), row, COLUMN_MIN_MAX);
@@ -802,13 +721,16 @@ ObjectPlacerPage::Vec3Range ObjectPlacerPage::add_vec3_range(QGridLayout *grid, 
 // One row of dials: the Min and Max of X, then of Y, then of Z, and a reset button
 // that puts all of them back.
 ObjectPlacerPage::AngleRange ObjectPlacerPage::add_angle_range(QGridLayout *grid, const QString &label,
-	const QString &tooltip, const Math::vec3 &default_min, const Math::vec3 &default_max)
+	ShapeDiagram diagram, const QString &tooltip, const Math::vec3 &default_min, const Math::vec3 &default_max)
 {
 	const int row = grid->rowCount();
 
-	QLabel *name = new QLabel(label);
+	auto *text = new QLabel(label);
+	text->setWordWrap(true);
+	auto *name = shape_label(text, diagram);
 	name->setToolTip(tooltip);
-	grid->addWidget(name, row, COLUMN_LABEL);
+	// Min and Max are already part of the dials, leaving their column free.
+	grid->addWidget(name, row, COLUMN_LABEL, 1, 2);
 
 	AngleRange range;
 	for (int axis = 0; axis < 3; ++axis)
@@ -914,7 +836,7 @@ void ObjectPlacerPage::load_settings()
 	updating_ = false;
 
 	// The filter is not remembered: it always starts from its default.
-	reset_filter();
+	resetFilter();
 }
 
 void ObjectPlacerPage::resetSettings()
@@ -1011,7 +933,7 @@ void ObjectPlacerPage::refresh()
 		button->setChecked(true);
 
 	if (has_asset)
-		asset_label_->setText(QString::fromUtf8("%1  (%2)").arg(asset.name, ObjectPlacer::kindLabel(asset.kind)));
+		asset_label_->setText(QString::fromUtf8("%1  (%2)").arg(asset.name, kindLabel(asset.kind)));
 	else
 		asset_label_->setText(uiText("Select a mesh or a node in the Asset Browser", "Выберите меш или ноду в Asset Browser"));
 	// The asset is kept while dummies are placed, but it is not what a click places.
@@ -1041,7 +963,7 @@ void ObjectPlacerPage::refresh()
 	status_label_->setText(status);
 }
 
-void ObjectPlacerPage::reset_filter()
+void ObjectPlacerPage::resetFilter()
 {
 	const PlacerOptions defaults;
 

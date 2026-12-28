@@ -1,10 +1,12 @@
 #include "PathPlacerPage.h"
+#include "ShapeDiagram.h"
+#include "ArtistStyle.h"
+#include "CurveParent.h"
 #include "AssetField.h"
 #include "SurfaceFilterButton.h"
 #include "UiHelpers.h"
 
 #include <editor/UnigineSelection.h>
-#include <editor/UnigineSelector.h>
 
 #include <QButtonGroup>
 #include <QCheckBox>
@@ -12,7 +14,7 @@
 #include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFileInfo>
-#include <QFrame>
+#include <QFormLayout>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -21,7 +23,6 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPushButton>
-#include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -40,17 +41,6 @@ namespace
 const char SETTINGS_ORGANIZATION[] = "zloy_pingvin";
 const char SETTINGS_APPLICATION[] = "artist_tool";
 const char SETTINGS_GROUP[] = "path_placer";
-
-// The width a number field is to keep whatever the style of the editor sets, see
-// PathPlacerPage::eventFilter().
-const char FIXED_WIDTH_PROPERTY[] = "artist_tool_fixed_width";
-
-void keep_fixed_width(QWidget *widget)
-{
-	const int width = widget->property(FIXED_WIDTH_PROPERTY).toInt();
-	if (width > 0 && (widget->minimumWidth() != width || widget->maximumWidth() != width))
-		widget->setFixedWidth(width);
-}
 
 // Checks the button with the id; none is left checked if there is no such button.
 void check_button(QButtonGroup *group, int id)
@@ -113,32 +103,7 @@ void PathPlacerPage::hideEvent(QHideEvent *event)
 
 bool PathPlacerPage::eventFilter(QObject *watched, QEvent *event)
 {
-	if (event->type() == QEvent::Wheel)
-	{
-		const QWidget *widget = qobject_cast<QWidget *>(watched);
-		if (widget && !widget->hasFocus())
-		{
-			event->ignore();
-			return true;
-		}
-	}
-	// The style of the editor gives number fields a width of its own every time it is
-	// applied to them - also when the tool window is docked or undocked, which gives
-	// its widgets a new parent. A field that is to be narrow gets its width back right
-	// after that.
-	if (event->type() == QEvent::StyleChange || event->type() == QEvent::Polish)
-	{
-		if (QWidget *widget = qobject_cast<QWidget *>(watched))
-			keep_fixed_width(widget);
-	}
-	// A click into a number field selects the whole number, so that a new one can be
-	// typed right away instead of erasing the old one first.
-	if (event->type() == QEvent::FocusIn)
-	{
-		if (QAbstractSpinBox *box = qobject_cast<QAbstractSpinBox *>(watched))
-			QTimer::singleShot(0, box, &QAbstractSpinBox::selectAll);
-	}
-	return QWidget::eventFilter(watched, event);
+	return filterFieldEvent(watched, event) || QWidget::eventFilter(watched, event);
 }
 
 namespace
@@ -147,45 +112,11 @@ namespace
 const int BUTTON_HEIGHT = 28;
 const QSize BUTTON_ICON_SIZE(16, 16);
 
-QIcon editor_icon(const char *path)
-{
-	return QIcon(QString::fromUtf8(path));
-}
-
-// A button that changes its look between the ordinary one and 'style' keeps the size
-// of the larger of the two, so that the row does not jump when it changes color.
-void keep_size_for_style(QPushButton *button, const QString &style)
-{
-	const QSize plain = button->sizeHint();
-	button->setStyleSheet(style);
-	const QSize styled = button->sizeHint();
-	button->setStyleSheet(QString());
-	button->setMinimumSize(plain.expandedTo(styled).expandedTo(QSize(0, BUTTON_HEIGHT)));
-}
-
-// The same look for a button whether it has the style or not.
-void set_style(QPushButton *button, const QString &style)
-{
-	if (button->styleSheet() != style)
-		button->setStyleSheet(style);
-}
-
 } // namespace
 
 void PathPlacerPage::build_ui()
 {
-	QVBoxLayout *page_layout = new QVBoxLayout(this);
-	page_layout->setContentsMargins(0, 0, 0, 0);
-
-	// The page is taller than a docked window usually is.
-	QScrollArea *scroll = new QScrollArea;
-	scroll->setFrameShape(QFrame::NoFrame);
-	scroll->setWidgetResizable(true);
-	page_layout->addWidget(scroll);
-
-	QWidget *content = new QWidget;
-	scroll->setWidget(content);
-	QVBoxLayout *layout = new QVBoxLayout(content);
+	QVBoxLayout *layout = makeScrollablePage(this);
 
 	QLabel *description = new QLabel(uiText(
 		"Places objects along a curve drawn through points. The curve is kept in the "
@@ -228,7 +159,6 @@ void PathPlacerPage::build_ui()
 		"Delete - удалить выделенную точку или объект\n"
 		"Ctrl + Z - отменить создание кривой, добавление / сдвиг точки, разделение, заполнение"));
 	hotkeys->setWordWrap(true);
-	hotkeys->setContentsMargins(6, 2, 6, 6);
 	hotkeys->setToolTip(loc_.tip(
 		"LMB - the left mouse button. Points and objects are ordinary nodes: they are "
 		"moved, deleted and reordered in the World Hierarchy as usual.\n"
@@ -241,12 +171,11 @@ void PathPlacerPage::build_ui()
 		"Выделенную точку можно двигать и гизмо редактора: берите его стрелки чуть в "
 		"стороне от точки."));
 
-	hotkeys_header_ = makeSectionHeader(loc_.hotkeys("Hotkeys", "Горячие клавиши"), hotkeys);
+	hotkeys_header_ = makeFramedSectionHeader(loc_.hotkeys("Hotkeys", "Горячие клавиши"), hotkeys);
 	hotkeys_header_->setToolTip(loc_.tip(
 		"Keys and mouse actions of the tool.",
 		"Клавиши и действия мышью для этого инструмента."));
-	layout->addWidget(hotkeys_header_);
-	layout->addWidget(hotkeys);
+	layout->addLayout(framedSectionLayout(hotkeys_header_, hotkeys));
 
 	layout->addStretch(1);
 }
@@ -267,9 +196,9 @@ QWidget *PathPlacerPage::build_path_group()
 
 	QHBoxLayout *buttons = new QHBoxLayout;
 	new_path_button_ = new QPushButton(uiText("New Path", "Новая кривая"));
-	new_path_button_->setIcon(editor_icon(":/images/icon_add.png"));
+	new_path_button_->setIcon(QIcon(QString::fromUtf8(":/images/icon_add.png")));
 	new_path_button_->setIconSize(BUTTON_ICON_SIZE);
-	keep_size_for_style(new_path_button_, goButtonStyle());
+	new_path_button_->setMinimumHeight(BUTTON_HEIGHT);
 	new_path_button_->setToolTip(loc_.tip(
 		"Create an empty path in the world: a node with \"path\" (the points) and "
 		"\"objects\" (what is placed) inside. Then add points with Add Points.",
@@ -280,9 +209,8 @@ QWidget *PathPlacerPage::build_path_group()
 	add_points_button_ = new QPushButton;
 	add_points_button_->setCheckable(true);
 	add_points_button_->setMinimumHeight(BUTTON_HEIGHT);
-	add_points_button_->setIcon(editor_icon(":/images/icons_pencil.png"));
+	add_points_button_->setIcon(QIcon(QString::fromUtf8(":/images/icons_pencil.png")));
 	add_points_button_->setIconSize(BUTTON_ICON_SIZE);
-	add_points_button_->setStyleSheet(primaryButtonStyle());
 	add_points_button_->setToolTip(loc_.tip(
 		"While it is on, every left click on a surface in the viewport adds a point; hold "
 		"the button to drag it over the surfaces. Esc turns it off.\n"
@@ -326,36 +254,13 @@ QWidget *PathPlacerPage::build_path_group()
 	QHBoxLayout *point_row = new QHBoxLayout;
 	point_row->setSpacing(3);
 	QLabel *point_label = new QLabel(uiText("Selected point", "Выделенная точка"));
+	point_label->setWordWrap(true);
 	point_label->setToolTip(point_tooltip);
 	point_row->addWidget(point_label);
 	point_row->addSpacing(6);
 
-	const QString neutral = QString::fromUtf8("#d6d6d6");
-	const QString light_text = QString::fromUtf8("#e4e4e4");
-	// An icon and a caption; the icon gets some room at the sides.
-	const QString point_button_style = toggleButtonStyle(neutral, light_text, 64)
-		+ QString::fromUtf8("QToolButton { padding: 3px 6px; }");
-	smooth_button_ = new QToolButton;
-	smooth_button_->setText(uiText("Smooth", "Плавная"));
-	smooth_button_->setIcon(makeToggleIcon(QString::fromUtf8(":/images/icon_stroke_default.png")));
-	corner_button_ = new QToolButton;
-	corner_button_->setText(uiText("Corner", "Угол"));
-	corner_button_->setIcon(makeToggleIcon(QString::fromUtf8(":/images/icon_curvature.png")));
-	for (QToolButton *button : {smooth_button_, corner_button_})
-	{
-		button->setCheckable(true);
-		button->setFocusPolicy(Qt::NoFocus);
-		button->setToolTip(point_tooltip);
-		button->setStyleSheet(point_button_style);
-		point_row->addWidget(button);
-	}
-	// The same look and size as Smooth / Corner, but it is an action, not a switch.
-	subdivide_button_ = new QToolButton;
-	subdivide_button_->setText(uiText("Subdivide", "Разделить"));
-	subdivide_button_->setIcon(editor_icon(":/sandworm/images/icon_point.png"));
-	subdivide_button_->setFocusPolicy(Qt::NoFocus);
-	subdivide_button_->setStyleSheet(point_button_style
-		+ QString::fromUtf8("QToolButton:pressed { background-color: #5c6066; }"));
+	const QString point_button_style = QStringLiteral("QToolButton { min-width: 64px; }");
+	addCurvePointButtons(point_row, point_tooltip, smooth_button_, corner_button_, subdivide_button_);
 	subdivide_button_->setToolTip(loc_.tip(
 		"Put a new point in the middle of the curve between two neighbouring points. "
 		"Select both of them first: click one, then Ctrl + click the other.\n"
@@ -363,19 +268,13 @@ QWidget *PathPlacerPage::build_path_group()
 		"Поставить новую точку посередине кривой между двумя соседними точками. Сначала "
 		"выделите обе: клик по одной, затем Ctrl + клик по другой.\n"
 		"Если выделено несколько соседних точек, делится каждый промежуток между ними."));
-	point_row->addWidget(subdivide_button_);
-	point_row->addStretch(1);
-
-	// One size for the three of them: that of the widest one.
-	QSize point_button_size;
+	// Keep the full caption after the editor applies its dock style.
 	for (QToolButton *button : {smooth_button_, corner_button_, subdivide_button_})
 	{
-		button->setIconSize(BUTTON_ICON_SIZE);
-		button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-		point_button_size = point_button_size.expandedTo(button->sizeHint());
+		button->setStyleSheet(point_button_style);
+		button->setMinimumHeight(BUTTON_HEIGHT);
+		button->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
 	}
-	for (QToolButton *button : {smooth_button_, corner_button_, subdivide_button_})
-		button->setFixedSize(point_button_size);
 	// The row of the selected points, in a frame of its own, as on the Road page.
 	QGroupBox *point_box = new QGroupBox(uiText("Point", "Точка"));
 	QVBoxLayout *point_layout = new QVBoxLayout(point_box);
@@ -391,7 +290,11 @@ QWidget *PathPlacerPage::build_path_group()
 		"Вкл: последняя точка соединяется с первой, кривая замыкается в кольцо (нужно "
 		"минимум три точки).\n"
 		"Выкл: кривая идёт от первой точки к последней."));
-	closed_row->addWidget(closed_, 1);
+	closed_row->addWidget(closed_);
+	auto *closed_icon = shape_icon(ShapeDiagram::Closed);
+	closed_icon->setToolTip(closed_->toolTip());
+	closed_row->addWidget(closed_icon);
+	closed_row->addStretch(1);
 	closed_row->addWidget(makeResetButton(loc_.tip("Reset to default", "Сбросить на значение по умолчанию"),
 		this, [this]() { closed_->setChecked(PathSettings().closed); }));
 	layout->addLayout(closed_row);
@@ -409,18 +312,20 @@ QWidget *PathPlacerPage::build_path_group()
 		"текущей, а её корневая нода выделяется в редакторе.\n"
 		"Список обновляется при открытии вкладки и кнопкой справа.");
 	QHBoxLayout *paths_header = new QHBoxLayout;
+	paths_header->setSpacing(3);
 	QLabel *paths_label = new QLabel(uiText("Paths in the world", "Кривые в мире"));
+	paths_label->setWordWrap(true);
 	paths_label->setToolTip(paths_tooltip);
 	paths_header->addWidget(paths_label, 1);
 	// The same look as Subdivide: an action with an icon and a caption.
 	QToolButton *rescan_button = new QToolButton;
 	rescan_button->setText(uiText("Find Paths", "Найти кривые"));
-	rescan_button->setIcon(editor_icon(":/images/icon_go_to_asset.png"));
+	rescan_button->setIcon(QIcon(QString::fromUtf8(":/images/icon_go_to_asset.png")));
 	rescan_button->setIconSize(BUTTON_ICON_SIZE);
 	rescan_button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 	rescan_button->setFocusPolicy(Qt::NoFocus);
-	rescan_button->setStyleSheet(point_button_style
-		+ QString::fromUtf8("QToolButton:pressed { background-color: #5c6066; }"));
+	rescan_button->setStyleSheet(point_button_style);
+	rescan_button->setMinimumHeight(BUTTON_HEIGHT);
 	rescan_button->setToolTip(loc_.tip("Look through the world for paths again.", "Заново найти кривые в мире."));
 	connect(rescan_button, &QToolButton::clicked, this, [this]() { rescan_paths(); });
 	paths_header->addWidget(rescan_button);
@@ -428,12 +333,14 @@ QWidget *PathPlacerPage::build_path_group()
 	// What can be done with the current path, as small buttons after Find Paths.
 	const auto make_path_button = [&](const char *icon, const QString &tooltip) {
 		QToolButton *button = new QToolButton;
-		button->setIcon(editor_icon(icon));
+		button->setIcon(QIcon(QString::fromUtf8(icon)));
 		button->setIconSize(BUTTON_ICON_SIZE);
 		button->setFocusPolicy(Qt::NoFocus);
-		button->setStyleSheet(point_button_style + QString::fromUtf8("QToolButton:pressed { background-color: #5c6066; }"));
+		button->setMinimumSize(BUTTON_HEIGHT, BUTTON_HEIGHT);
+		button->setMaximumWidth(78);
+		button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 		button->setToolTip(tooltip);
-		paths_header->addWidget(button);
+		paths_header->addWidget(button, 1);
 		return button;
 	};
 	clone_path_button_ = make_path_button(":/images/icon_clone.png", loc_.tip(
@@ -471,62 +378,12 @@ QWidget *PathPlacerPage::build_path_group()
 	paths_list_->setAlternatingRowColors(true);
 	paths_list_->setUniformItemSizes(true);
 	paths_list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-	paths_list_->setStyleSheet(QString::fromUtf8(
-		"QListWidget { background-color: #26282b; alternate-background-color: #303338; }"
-		"QListWidget::item { padding: 1px 4px; }"
-		"QListWidget::item:selected { background-color: #2f6fd6; color: white; }"));
 	layout->addWidget(paths_list_);
 
-	// Where the new paths go, as the Parent of the Object Placer.
-	const QString parent_tooltip = loc_.tip(
-		"New paths (New Path, Clone) become children of this node. World root - they are added "
-		"to the end of the World Hierarchy; a clone then goes next to its path.",
-		"Новые кривые («Новая кривая», клон) становятся детьми этой ноды. [[World root|Корень мира]] - "
-		"добавляются в конец World Hierarchy; клон тогда кладётся рядом со своей кривой.");
-	QHBoxLayout *parent_row = new QHBoxLayout;
-	parent_row->setSpacing(3);
-	QLabel *parent_title = new QLabel(uiText("Parent", "Родитель"));
-	parent_title->setToolTip(parent_tooltip);
-	parent_row->addWidget(parent_title);
-	parent_row->addSpacing(6);
-	parent_label_ = new QLabel;
-	parent_label_->setToolTip(parent_tooltip);
-	parent_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-	parent_row->addWidget(parent_label_, 1);
-	const auto make_parent_button = [&](const QString &text, const char *icon, const QString &tooltip) {
-		QToolButton *button = new QToolButton;
-		button->setText(text);
-		button->setIcon(editor_icon(icon));
-		button->setIconSize(BUTTON_ICON_SIZE);
-		button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-		button->setFocusPolicy(Qt::NoFocus);
-		button->setToolTip(tooltip);
-		button->setStyleSheet(choiceButtonStyle());
-		parent_row->addWidget(button);
-		return button;
-	};
-	QToolButton *parent_select = make_parent_button(uiText("Use selected", "Взять выделенную"), ":/images/icon_stack.png",
-		loc_.tip("Make the node selected in the World Hierarchy the parent of the new paths.",
-			"Сделать ноду, выделенную в World Hierarchy, родителем новых кривых."));
-	parent_clear_button_ = make_parent_button(uiText("Clear", "Сбросить"), ":/images/icon_delete_trash.png",
-		loc_.tip("Put the new paths into the world root again.", "Снова класть новые кривые в корень мира."));
-	layout->addLayout(parent_row);
-	connect(parent_select, &QToolButton::clicked, this, [this]() {
-		const ::UnigineEditor::SelectorNodes *selector = Selection::getSelectorNodes();
-		if (!selector || selector->empty())
-		{
-			message_ = uiText("Select a node in the World Hierarchy to use it as the parent.",
-				"Выделите ноду в World Hierarchy, чтобы сделать её родителем.");
-			refresh();
-			return;
-		}
-		message_.clear();
-		placer_->setParentNode(selector->getNodes()[0]);
-	});
-	connect(parent_clear_button_, &QToolButton::clicked, this, [this]() {
-		message_.clear();
-		placer_->setParentNode(Unigine::NodePtr());
-	});
+	layout->addLayout(PathPlacer::curveParent.makeRow(loc_, [this](const QString &text) {
+		message_ = text;
+		refresh();
+	}));
 
 	connect(paths_list_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
 		message_.clear();
@@ -600,9 +457,16 @@ QWidget *PathPlacerPage::build_ground_block()
 		"Вкл: каждый объект ставится на поверхность под кривой (ищется на 5 юнитов выше "
 		"кривой и на 100 ниже) - из тех, что отмечены в [[Lay On|«Класть на»]].\n"
 		"Выкл: объекты стоят точно на кривой."));
-	QHBoxLayout *snap_row = new QHBoxLayout;
-	snap_row->setSpacing(6);
-	snap_row->addWidget(snap_to_ground_);
+	// Let Qt wrap the offset controls only if the translated row does not fit.
+	auto *snap_layout = new QFormLayout;
+	snap_layout->setRowWrapPolicy(QFormLayout::WrapLongRows);
+	snap_layout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+	snap_layout->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+	snap_layout->setHorizontalSpacing(6);
+	snap_layout->setVerticalSpacing(3);
+	auto *snap_row = new QHBoxLayout;
+	snap_row->setSpacing(4);
+	snap_layout->addRow(snap_to_ground_, snap_row);
 
 	// Shown only while Snap To Ground is on, see refresh().
 	const QString ground_offset_tooltip = loc_.tip(
@@ -614,9 +478,11 @@ QWidget *PathPlacerPage::build_ground_block()
 		"Surface в редакторе. Минус утапливает их в поверхность.\n"
 		"Идёт строго вверх, а не по наклону, поэтому объекты остаются под кривой, а "
 		"секции забора - состыкованными.");
-	ground_offset_label_ = new QLabel(uiText("Offset From Surface", "Отступ от поверхности"));
+	auto *offset_text = new QLabel(uiText("Offset From Surface", "Отступ от поверхности"));
+	offset_text->setWordWrap(true);
+	ground_offset_label_ = shape_label(offset_text, ShapeDiagram::VerticalOffset);
 	ground_offset_label_->setToolTip(ground_offset_tooltip);
-	ground_offset_label_->setContentsMargins(8, 0, 0, 0);
+	ground_offset_label_->setContentsMargins(4, 0, 0, 0);
 	snap_row->addWidget(ground_offset_label_);
 	ground_offset_ = make_spin_box(-100000.0, 100000.0, 0.1, 3, ground_offset_tooltip);
 	snap_row->addWidget(ground_offset_, 1);
@@ -628,7 +494,7 @@ QWidget *PathPlacerPage::build_ground_block()
 
 	// The ground is not watched: after it has changed, the objects are put on it anew.
 	refresh_ground_ = new QPushButton(uiText("Recompute", "Пересчитать"));
-	refresh_ground_->setIcon(editor_icon(":/images/tools/icon_drop_to_ground.png"));
+	refresh_ground_->setIcon(QIcon(QString::fromUtf8(":/images/tools/icon_drop_to_ground.png")));
 	refresh_ground_->setIconSize(BUTTON_ICON_SIZE);
 	refresh_ground_->setFocusPolicy(Qt::NoFocus);
 	refresh_ground_->setToolTip(loc_.tip(
@@ -638,7 +504,7 @@ QWidget *PathPlacerPage::build_ground_block()
 		"Заново поставить объекты на землю: после того как изменилась сама земля "
 		"(подправили террейн, сдвинули объекты) - кривая этого сама не замечает."));
 	snap_row->addWidget(refresh_ground_);
-	layout->addLayout(snap_row, row, 0, 1, 2);
+	layout->addLayout(snap_layout, row, 0, 1, 2);
 	layout->addWidget(makeResetButton(reset_tooltip, this, [this, defaults]() {
 		snap_to_ground_->setChecked(defaults.snap_to_ground);
 	}), row, 2);
@@ -703,7 +569,7 @@ QWidget *PathPlacerPage::build_objects_group()
 		"объекта до начала следующего.\n"
 		"Действует на объекты без собственной длины: те, что вы сами положили в "
 		"«objects». Объекты, созданные кнопкой [[Fill Path|«Заполнить кривую»]], сохраняют длины из паттерна.");
-	QLabel *step_label = new QLabel(uiText("Step", "Шаг"));
+	auto *step_label = shape_label(uiText("Step", "Шаг"), ShapeDiagram::Spacing);
 	step_label->setToolTip(step_tooltip);
 	layout->addWidget(step_label, row, 0);
 	step_ = make_spin_box(0.01, 100000.0, 0.1, 3, step_tooltip);
@@ -793,9 +659,9 @@ QWidget *PathPlacerPage::build_objects_group()
 		"Хранится в самой кривой."));
 	update_row->addWidget(live_update_, 1);
 	rearrange_button_ = new QPushButton(uiText("Rearrange Now", "Расставить заново"));
-	rearrange_button_->setIcon(editor_icon(":/images/action_material_inherit.png"));
+	rearrange_button_->setIcon(QIcon(QString::fromUtf8(":/images/action_material_inherit.png")));
 	rearrange_button_->setIconSize(BUTTON_ICON_SIZE);
-	keep_size_for_style(rearrange_button_, attentionButtonStyle());
+	rearrange_button_->setMinimumHeight(BUTTON_HEIGHT);
 	rearrange_button_->setToolTip(loc_.tip(
 		"Put all objects back on the path right now.",
 		"Прямо сейчас вернуть все объекты на кривую."));
@@ -838,7 +704,7 @@ QWidget *PathPlacerPage::build_pattern_group()
 
 	QHBoxLayout *buttons = new QHBoxLayout;
 	pattern_add_button_ = new QPushButton(uiText("Add Selected Assets", "Добавить выбранные ассеты"));
-	pattern_add_button_->setIcon(editor_icon(":/images/mods/icon_object_mode.png"));
+	pattern_add_button_->setIcon(QIcon(QString::fromUtf8(":/images/mods/icon_object_mode.png")));
 	pattern_add_button_->setIconSize(BUTTON_ICON_SIZE);
 	pattern_add_button_->setMinimumHeight(BUTTON_HEIGHT);
 	pattern_add_button_->setToolTip(loc_.tip(
@@ -852,7 +718,7 @@ QWidget *PathPlacerPage::build_pattern_group()
 		"Паттерн повторяется вдоль кривой: например, забор 3, калитка 1, забор 3, забор 1."));
 	buttons->addWidget(pattern_add_button_, 1);
 	pattern_clear_button_ = new QPushButton(uiText("Clear", "Очистить"));
-	pattern_clear_button_->setIcon(editor_icon(":/images/icon_delete_trash.png"));
+	pattern_clear_button_->setIcon(QIcon(QString::fromUtf8(":/images/icon_delete_trash.png")));
 	pattern_clear_button_->setIconSize(BUTTON_ICON_SIZE);
 	pattern_clear_button_->setMinimumHeight(BUTTON_HEIGHT);
 	pattern_clear_button_->setToolTip(loc_.tip("Remove all assets from the pattern.",
@@ -862,10 +728,10 @@ QWidget *PathPlacerPage::build_pattern_group()
 
 	fill_button_ = new QPushButton;
 	fill_button_->setMinimumHeight(30);
-	fill_button_->setIcon(editor_icon(":/images/tools/icon_drop_to_ground.png"));
+	fill_button_->setIcon(QIcon(QString::fromUtf8(":/images/tools/icon_drop_to_ground.png")));
 	fill_button_->setIconSize(BUTTON_ICON_SIZE);
 	// Green while the path can be filled, gray while it can not.
-	fill_button_->setStyleSheet(goButtonStyle());
+	fill_button_->setProperty("artistAction", "primary");
 	fill_button_->setToolTip(loc_.tip(
 		"Fill the whole path with the pattern, repeated as many times as it fits. The "
 		"objects that are on the path now are replaced.\n"
@@ -1028,7 +894,7 @@ void PathPlacerPage::refresh()
 	snap_to_ground_->setChecked(settings.snap_to_ground);
 	if (!ground_offset_->hasFocus())
 		ground_offset_->setValue(settings.ground_offset);
-	for (QWidget *widget : {static_cast<QWidget *>(ground_offset_label_), static_cast<QWidget *>(ground_offset_),
+	for (QWidget *widget : {ground_offset_label_, static_cast<QWidget *>(ground_offset_),
 			static_cast<QWidget *>(ground_offset_reset_)})
 		widget->setVisible(settings.snap_to_ground);
 	refresh_ground_->setEnabled(has_path && settings.snap_to_ground);
@@ -1051,16 +917,13 @@ void PathPlacerPage::refresh()
 
 	// New Path is green while there is no path to work with - it is the thing to
 	// press then; with a path it is an ordinary gray button.
-	set_style(new_path_button_, has_path ? QString() : goButtonStyle());
+	ArtistStyle::setAction(new_path_button_, has_path ? "normal" : "primary");
 	clone_path_button_->setEnabled(has_path);
 	remove_curve_button_->setEnabled(has_path);
 	remove_path_button_->setEnabled(has_path);
-	const Unigine::NodePtr parent = placer_->getParentNode();
-	parent_label_->setText(parent ? QString::fromUtf8(parent->getName()) : uiText("World root", "Корень мира"));
-	parent_clear_button_->setEnabled(bool(parent));
 	// Rearrange Now is blue while Live Update is off: the objects are not put back
 	// on the path by themselves then, the button is the way to do it.
-	set_style(rearrange_button_, placer_->isLiveUpdate() ? QString() : attentionButtonStyle());
+	ArtistStyle::setAction(rearrange_button_, placer_->isLiveUpdate() ? "normal" : "accent");
 
 	add_points_button_->setText(placer_->isAddingPoints() ? uiText("Stop Adding Points (Esc)", "Закончить добавление (Esc)")
 		: uiText("Add Points", "Добавить точки"));
@@ -1292,7 +1155,7 @@ void PathPlacerPage::refresh_pattern()
 		AssetField *name = new AssetField(name_options);
 		name->setValue(QFileInfo(pattern[i].asset.name).completeBaseName(), true);
 		name->setIcon(kindIcon(pattern[i].asset.kind));
-		name->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		name->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 		row_layout->addWidget(name, 1);
 		// Later: the row goes away with the list.
 		name->on_picked = [this, i](const Unigine::Vector<Unigine::UGUID> &guids) {
@@ -1310,7 +1173,7 @@ void PathPlacerPage::refresh_pattern()
 			refresh();
 		};
 
-		QComboBox *role = new QComboBox;
+		QComboBox *role = new ArtistStyle::Picker;
 		role->addItem(uiText("Pattern", "Паттерн"), int(PATH_PATTERN_REPEAT));
 		role->addItem(uiText("Start", "Начало"), int(PATH_PATTERN_START));
 		role->addItem(uiText("End", "Конец"), int(PATH_PATTERN_END));
@@ -1340,7 +1203,6 @@ void PathPlacerPage::refresh_pattern()
 		// The style of the editor gives number fields a width of its own, which beats a
 		// fixed width set from the code; the narrow fields get theirs back after every
 		// restyle, see eventFilter().
-		count->setProperty(FIXED_WIDTH_PROPERTY, 50);
 		narrow_fields.append(count);
 		count->setToolTip(count_tooltip);
 		count->setFocusPolicy(Qt::StrongFocus);
@@ -1354,7 +1216,6 @@ void PathPlacerPage::refresh_pattern()
 		QDoubleSpinBox *length = make_spin_box(0.0, 100000.0, 0.1, 3, length_tooltip);
 		length->setValue(pattern[i].length);
 		pattern_lengths_.append(length);
-		length->setProperty(FIXED_WIDTH_PROPERTY, 58);
 		narrow_fields.append(length);
 		row_layout->addWidget(length);
 		connect(length, &QDoubleSpinBox::valueChanged, this, [this, i](double value) {
@@ -1406,7 +1267,7 @@ void PathPlacerPage::refresh_pattern()
 	for (QWidget *field : narrow_fields)
 	{
 		field->ensurePolished();
-		keep_fixed_width(field);
+		keepFieldWidth(field, field->sizeHint().width());
 	}
 }
 

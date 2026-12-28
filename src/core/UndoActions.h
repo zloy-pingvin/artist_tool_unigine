@@ -5,10 +5,15 @@
 #include <UnigineGUID.h>
 #include <UnigineNode.h>
 #include <UnigineObjects.h>
+#include <UniginePhysics.h>
 #include <UnigineProperties.h>
 #include <UnigineWorld.h>
 
 #include <QByteArray>
+#include <QElapsedTimer>
+#include <QHash>
+#include <QObject>
+#include <QJsonObject>
 #include <QString>
 #include <QVector>
 
@@ -18,26 +23,73 @@
 // data kept in nodes (the settings of a road, the values of its points) and the
 // materials of nodes.
 //
-// The steps are made by the plugin, so their code goes away with it: when the plugin
-// is unloaded while some of them are in the history, the history is cleared (see
-// releaseUndoActions()).
+// The plugin clears the editor history in shutdown() before unloading its DLL.
 namespace ArtistTool
 {
 
-// Values in the data of nodes, changed as one step. The nodes are found by their IDs,
-// so the step still works after they were removed and brought back by other steps.
-class SetNodeDataAction final : public ::UnigineEditor::Action
+// Every action with code in this plugin must leave the history before unload.
+class TrackedEditorAction : public ::UnigineEditor::Action
 {
 public:
-	SetNodeDataAction();
-	~SetNodeDataAction() override;
+	TrackedEditorAction() = default;
+	TrackedEditorAction(const TrackedEditorAction &) = delete;
+	TrackedEditorAction &operator=(const TrackedEditorAction &) = delete;
+};
 
+// Marks changes made outside an undo action, on both old and new Editor SDKs.
+void markEditorWorldModified();
+TrackedEditorAction *worldDataChange(const char *key, const QByteArray &value);
+// For Remove Curve, where the previous parent disappears in the same undo step.
+TrackedEditorAction *moveCurveOutput(const Unigine::Vector<Unigine::NodePtr> &nodes, const Unigine::NodePtr &group);
+
+// Every other editor action (including Undo or Redo) closes a series.
+template<class Entry>
+class EditSeries final : public QObject
+{
+public:
+	EditSeries()
+	{
+		using ::UnigineEditor::Undo;
+		connect(Undo::instance(), &Undo::activity, this, [this]() { if (!pushing_) last_.reset(); });
+	}
+
+	std::shared_ptr<QVector<Entry>> previous(const QString &key = {}) const
+	{
+		return key == key_ && age_.isValid() && age_.elapsed() < 1500 ? last_.lock() : nullptr;
+	}
+	void continued()
+	{
+		age_.start();
+		markEditorWorldModified();
+	}
+	void start(TrackedEditorAction *step, const std::shared_ptr<QVector<Entry>> &entries, const QString &key = {})
+	{
+		key_ = key;
+		last_ = entries;
+		pushing_ = true;
+		::UnigineEditor::Undo::apply(step);
+		pushing_ = false;
+		age_.start();
+	}
+private:
+	std::weak_ptr<QVector<Entry>> last_;
+	QString key_;
+	QElapsedTimer age_;
+	bool pushing_{};
+};
+
+// Values in the data of nodes, changed as one step. The nodes are found by their IDs,
+// so the step still works after they were removed and brought back by other steps.
+class SetNodeDataAction final : public TrackedEditorAction
+{
+public:
 	// The value the data 'name' of the node is to get; what it has now is kept for undo.
 	void set(const Unigine::NodePtr &node, const char *name, const QByteArray &value);
 	bool isEmpty() const;
-	// What is changed, for merging (see push()): changes of the same data join only if
-	// they change the same thing. Empty - any change of that data.
-	void setMergeKey(const QString &key) { merge_key_ = key; }
+	bool matches(bool after) const;
+	// Merge consecutive edits to the same settings, including resets to defaults.
+	static void saveSettings(const Unigine::NodePtr &node, const char *name, const QJsonObject &settings,
+		QByteArray &saved, bool undoable, bool merge = true);
 
 	void apply() override;
 	void undo() override;
@@ -60,17 +112,15 @@ private:
 	void put(bool after) const;
 
 	// Shared with push(), which tells by it whether the last step is still there.
-	std::shared_ptr<QVector<Entry>> entries_;
+	std::shared_ptr<QVector<Entry>> entries_ = std::make_shared<QVector<Entry>>();
+	QHash<QPair<int, QByteArray>, qsizetype> positions_;
 	QString merge_key_;
 };
 
 // The materials of nodes (meshes and decals) changed as one step.
-class SetMaterialsAction final : public ::UnigineEditor::Action
+class SetMaterialsAction final : public TrackedEditorAction
 {
 public:
-	SetMaterialsAction();
-	~SetMaterialsAction() override;
-
 	// The material all the surfaces of the node are to get; the ones every surface has
 	// now are kept for undo.
 	void set(const Unigine::NodePtr &node, const Unigine::UGUID &material);
@@ -97,27 +147,49 @@ private:
 	QVector<Entry> entries_;
 };
 
+// The physical bodies of objects changed as one step, the way the Physics tab of the editor
+// does it: a body taken off stays whole with the step, turned off, and comes back on undo.
+// The engine deletes it with the last pointer to it, so with the step.
+class SetBodiesAction final : public TrackedEditorAction
+{
+public:
+	// The body the object is to get, null - none; the one it has now is kept for undo.
+	void set(const Unigine::ObjectPtr &object, const Unigine::BodyPtr &body);
+	bool isEmpty() const { return entries_.isEmpty(); }
+
+	void apply() override { put(true); }
+	void undo() override { put(false); }
+	void redo() override { put(true); }
+
+private:
+	struct Entry
+	{
+		int node{0};
+		Unigine::BodyPtr before;
+		Unigine::BodyPtr after;
+		bool before_enabled{true};
+		bool after_enabled{true};
+	};
+	void put(bool after);
+
+	QVector<Entry> entries_;
+};
+
 // Files of the project overwritten, as one step: undo writes back what they had and
 // the engine reloads them. Files are not created or removed by it: an asset removed
 // and made again would get another GUID, and what refers to it would lose it.
-class SetFilesAction final : public ::UnigineEditor::Action
+class MeshFileHistory
 {
 public:
-	SetFilesAction();
-	~SetFilesAction() override;
-
-	// Call before the file (a path in the data of the project) is written: it is kept
-	// for undo if it is there; then after(). False: it could not be read. It must not be written
-	// then, the undo would have nothing to put back.
+	// For existing files, bracket each overwrite with before()/after().
+	// Abort if the original or replacement cannot be captured.
 	bool before(const QString &file);
 	// Call after the file is written: what it has now is kept for redo. False: it could not be read.
 	bool after(const QString &file);
 	bool isEmpty() const { return entries_.isEmpty(); }
 
-	// The files are written already when the step is applied.
-	void apply() override {}
-	void undo() override;
-	void redo() override;
+	// Undo/Redo must validate the entire set before changing any scene state.
+	bool restore(bool after, bool failed_generation = false) const;
 
 private:
 	struct Entry
@@ -129,8 +201,6 @@ private:
 		QByteArray before;
 		QByteArray after;
 	};
-	void put(bool after) const;
-
 	QVector<Entry> entries_;
 };
 
@@ -226,20 +296,13 @@ struct PieceState
 
 // Road pieces changed in place by a Generate, as one step: undo gives them back the
 // mesh, the name and the surface settings they had.
-class SetPiecesAction final : public ::UnigineEditor::Action
+class SetPiecesAction final : public TrackedEditorAction
 {
 public:
-	SetPiecesAction();
-	~SetPiecesAction() override;
-
 	// 'before' - what the node had before it was changed; what it has now is kept for
 	// redo.
 	void add(const Unigine::NodePtr &node, const PieceState &before);
-	// The files the pieces got written anew, a part of this step (it owns them): undo
-	// gives the files back what they had first and then the pieces their settings, so
-	// that the surfaces of the old mesh are there to take them; redo the same way.
-	void setFiles(SetFilesAction *files);
-	bool isEmpty() const { return entries_.isEmpty() && (!files_ || files_->isEmpty()); }
+	bool isEmpty() const { return entries_.isEmpty(); }
 
 	// The pieces are changed already when the step is applied.
 	void apply() override {}
@@ -256,15 +319,13 @@ private:
 	void put(bool after) const;
 
 	QVector<Entry> entries_;
-	SetFilesAction *files_{nullptr};
 };
 
 // The rest of what the surfaces of road pieces had (PieceState::putExtras()), for a step with
 // a SetPiecesAction, which does not give it back: its files are written back first and the
 // surfaces of another name start without it. So one such action goes into the step before
-// that one, for when the step is undone, and one after it, for when it is redone. It needs no
-// count of its own (see releaseUndoActions()): the SetPiecesAction is in the same step.
-class SetPieceExtrasAction final : public ::UnigineEditor::Action
+// that one, for when the step is undone, and one after it, for when it is redone.
+class SetPieceExtrasAction final : public TrackedEditorAction
 {
 public:
 	enum When
@@ -327,12 +388,9 @@ private:
 // the world), applied right after their CreateNodesAction in the same step: the redo of
 // that action puts every node last, and a point put between two points of a curve would
 // come back at its end.
-class SetNodeOrderAction final : public ::UnigineEditor::Action
+class SetNodeOrderAction final : public TrackedEditorAction
 {
 public:
-	SetNodeOrderAction();
-	~SetNodeOrderAction() override;
-
 	// The node, where it stands now.
 	void add(const Unigine::NodePtr &node);
 	bool isEmpty() const { return entries_.isEmpty(); }
@@ -352,9 +410,5 @@ private:
 	};
 	QVector<Entry> entries_;
 };
-
-// Clears the undo history of the editor if it holds steps made by the plugin. Called
-// when the plugin is unloaded: the editor could not undo or even delete them later.
-void releaseUndoActions();
 
 } // namespace ArtistTool

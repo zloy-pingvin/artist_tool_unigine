@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Artist Tools · Регрессия</title>
+<style>
+:root{color-scheme:dark;--bg:#181b1f;--panel:#23282f;--field:#161a1f;--border:#3b424d;--ink:#eef1f5;--soft:#aab6c5;--blue:#88c2ff;--good:#79dbaa;--bad:#ff9292;--warn:#ebc071}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.48 "Segoe UI",sans-serif}
+main{max-width:1780px;padding:24px clamp(14px,3vw,54px) 60px;margin:auto}
+h1,h2,p{margin:0}h1{font-size:23px;line-height:1.28;letter-spacing:-.4px}h2{font-size:17px}
+header,.flex,.meta,.stats,.filters,.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+header,.toolbar{justify-content:space-between}header{margin-bottom:20px}
+.logo{display:flex;gap:13px;align-items:center}.logo svg{color:#e1b458;width:40px;height:40px;background:#302d24;border-radius:9px;padding:7px}
+small,.soft,.setup,.caption{color:var(--soft)}small,.caption{font-size:12px}
+button,input,select,textarea,.file{font:inherit;color:var(--ink);border:1px solid var(--border);border-radius:6px;min-height:34px;background:var(--field);padding:6px 10px}
+button,.file{background:#303741;font-weight:600;cursor:pointer;white-space:nowrap}button:hover,.file:hover{background:#414b57}
+button.primary{background:#2b6095;border-color:#427fbc;color:white}button.primary:hover{background:#3776b2}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.meta{align-items:flex-end;background:var(--panel);padding:14px 16px;border:1px solid var(--border);border-radius:9px;gap:12px}
+.meta label{flex:1;min-width:135px}.meta label:first-child{flex:1.6}.meta input{width:100%;margin-top:4px}
+#reference,#notice{padding-top:9px;overflow-wrap:anywhere}#notice{color:var(--warn)}#notice:empty{display:none}
+.stats{gap:20px;margin-top:18px;font-size:13px;color:var(--soft)}.stats b{font-size:21px;color:var(--ink);margin-right:5px;font-variant-numeric:tabular-nums}.stats .danger b{color:var(--bad)}
+.track{margin:9px 0 8px;display:flex;height:5px;border-radius:3px;overflow:hidden;background:var(--border)}
+.track i:first-child{background:var(--good)}.track i:nth-child(2){background:var(--bad)}.track i:nth-child(3){background:var(--warn)}.track i:nth-child(4){background:#79bbff}.track i:last-child{background:#8592a1}
+.partial{color:#79bbff}
+.filters{position:sticky;top:0;background:var(--bg);padding:12px 0;border-bottom:1px solid var(--border);z-index:2}
+.filters input{flex:1;min-width:170px}.filters select{max-width:100%}
+#count{min-width:68px;text-align:right;font-size:13px;font-variant-numeric:tabular-nums}
+section{margin-top:22px;border:1px solid var(--border);border-radius:9px;overflow:hidden}
+.heading{padding:13px 15px;background:#272d35;border-bottom:1px solid var(--border)}.setup{font-size:13px;max-width:1180px;margin-top:5px}
+.rows{display:grid;grid-template-columns:1fr 1.65fr 1.75fr minmax(155px,.82fr);gap:18px;padding:14px 15px}
+.rows+.rows{border-top:1px solid #363c45}.rows:nth-child(even){background:#20252b}
+.rows>div,.rows>label{min-width:0;overflow-wrap:anywhere}.rows:hover{background:#262e37}
+.rows .case{font-weight:600}.case small{display:block;color:var(--blue);font:12px/1.4 Consolas,monospace;margin-bottom:5px}
+.rows .step{color:#d9e1eb}.expected{color:#dae6df}.rows select,textarea{width:100%;font-size:13px}.rows select{font-weight:600}
+textarea{display:block;min-height:34px;resize:vertical;margin-top:6px}
+.note{margin-top:6px}summary{cursor:pointer;color:var(--soft);font-size:12px}
+.pass{color:var(--good)}.fail{color:var(--bad)}.blocked{color:var(--warn)}.na{color:#b4bdc8}.alert{box-shadow:inset 3px 0 var(--bad)}
+option{color:var(--ink)}.baseline{display:block;margin-top:5px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.empty{padding:40px 10px;text-align:center;color:var(--soft)}
+.guide{margin-top:12px;color:var(--soft);max-width:1050px}.guide summary{color:var(--blue);font-size:13px}.guide p{margin:6px 0}
+#hash{overflow-wrap:anywhere;font:12px/1.5 Consolas,monospace;color:var(--soft)}#hash:not(:empty){margin-top:8px}
+.rows .caption{display:block;color:#9daabc;font-size:11px;letter-spacing:.04em;margin-bottom:3px}
+@media(max-width:999px){.rows{grid-template-columns:1fr 1fr;gap:10px}.case{order:-2}.result{order:-1}.caption{display:block;margin-bottom:4px}.meta label{min-width:200px}}
+@media(max-width:620px){.rows{grid-template-columns:1fr}.result{order:1}.filters{position:static}.filters>*{width:100%}.stats{gap:12px}.stats b{font-size:18px}.flex{gap:5px}button{font-size:13px}}
+#review{background:var(--panel);border:1px solid var(--border);border-radius:8px;margin:12px 0}
+#review summary{padding:13px 15px;cursor:pointer}#review summary b{margin-right:12px}
+#reviewBody{padding:0 12px 12px}#reviewBody p{margin:6px 4px;font-size:13px;overflow-wrap:anywhere}
+.groupLine{display:grid;grid-template-columns:minmax(172px,1.1fr) minmax(118px,.74fr) 2fr 20px;align-items:center;gap:12px;background:none;border:0;border-top:1px solid #383f48;border-radius:0;text-align:left;width:100%;padding:8px}
+.groupLine:hover{background:#303943}.groupLine span{overflow-wrap:anywhere}
+.groupLine b{display:inline-block;font-size:11px;width:50px;color:#99bde3;letter-spacing:.04em}
+.groupLine small{font-size:12px;line-height:1.4;color:var(--soft)}
+.groupLine .track{height:5px;margin:4px 0 0}.groupLine .track i:last-child{background:#4f5761}
+.groupLine .changes{display:block;font-size:12px;color:var(--soft)}.groupLine .state{font-size:13px}
+@media(max-width:780px){.groupLine{grid-template-columns:1fr 1fr}.groupLine .state{grid-column:1/-1}.groupLine .arrow{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 19 8 4h8l5 15zM12 5v3m0 2v3m0 2v3"/></svg><div><h1>Artist Tools</h1><div class="soft">Проверка между сборками</div></div></div>
+ <div class="flex">
+  <button id="openBase">Эталон из JSON</button>
+  <button id="openCurrent">Открыть прогон</button>
+  <button id="next">Новая сборка</button>
+  <button id="csv">CSV</button>
+  <button class="primary" id="save">Сохранить JSON</button>
+ </div>
+</header>
+<div class="meta">
+ <label>Текущая сборка<input id="build" placeholder="Версия и номер сборки" autocomplete="off"></label>
+ <button id="pickDll" title="Посчитать SHA-256 локально. Файл не выполняется и не отправляется.">Указать DLL</button>
+ <label>Движок и конфигурация<input id="engine" placeholder="2.22 · double · Release" autocomplete="off"></label>
+ <label>Сцена и ревизия<input id="fixture" placeholder="empty_cpp · ревизия" autocomplete="off"></label>
+ <label>Проверил<input id="tester" placeholder="Имя" autocomplete="off"></label>
+</div>
+<input type="file" id="jsonFile" accept=".json,application/json" hidden>
+<input type="file" id="dllFile" accept=".dll,.so,.dylib" hidden>
+<div id="hash"></div>
+<div class="toolbar"><div id="reference" class="soft"></div><div class="flex"><button id="clearBase" hidden>Снять эталон</button><small id="autosave"></small></div></div>
+<div id="notice" role="status"></div>
+<details class="guide"><summary>Как сравнить две сборки</summary>
+<p>Пройдите выбранный набор на тестовой сцене, укажите уникальный номер сборки и сохраните JSON. Для второй сборки нажмите «Новая сборка» или загрузите первый JSON как эталон. Используйте те же входные данные. «Частично» означает, что проверена лишь часть сценария. Подробности есть в комментарии.</p>
+<p>«Быстрый» охватывает все разделы. «Критичные» включает быстрый. «Функции» включает оба набора. В «Все проверки» также входят стендовые сценарии и нагрузка. Счётчики сверху относятся ко всей матрице. У фильтров виден прогресс выбранного набора. Экспорт всегда включает весь прогон.</p>
+<p>Регрессия означает, что тот же сценарий проходил на эталоне, а теперь воспроизводится ошибка. Пропущенные и изменённые проверки подсчитываются отдельно. При ошибке запишите фактический результат и ссылку на лог. Отметки сохраняются локально, для переносимой копии используйте JSON.</p>
+</details>
+<div id="stats" class="stats" aria-label="Итого по всей матрице"></div><div class="track" id="track"></div>
+<details id="review"><summary id="reviewTitle"></summary><div id="reviewBody"></div></details>
+<div class="filters">
+ <select id="suite" aria-label="Набор проверок"></select>
+ <select id="section" aria-label="Раздел"></select>
+ <input id="query" type="search" placeholder="Поиск по ID, функции и шагам" aria-label="Поиск">
+ <select id="filter" aria-label="Статус проверки"></select>
+ <button id="all">Сбросить фильтры</button>
+ <span class="soft" id="count"></span>
+</div>
+<div id="list"></div>
+<noscript>Для интерактивной матрицы нужен JavaScript. Исходные сценарии лежат в matrix.js.</noscript>
+</main>
+<!-- embedded-report -->
+<script src="matrix.js"></script>
+<script src="results.js"></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const groups=globalThis.ARTIST_TESTS;
+if(!groups || !globalThis.ARTIST_RUNS) { $('notice').textContent='Проверьте наличие matrix.js и results.js рядом с index.html.'; throw Error('matrix.js'); }
+const {schema,statusText,tiers,suites,fields,tests,empty,outcome,delta,parseRun}=globalThis.ARTIST_RUNS;
+const storageKey=schema+'@'+location.pathname;
+function element(tag,cls='',str=''){const e=document.createElement(tag);e.className=cls;e.textContent=str;return e}
+function option(sel,value,text){sel.add(new Option(text,value))}
+for(const [v,t] of Object.entries(suites)) option($('suite'),v,t+' · '+tests.filter(c=>v.includes(c.tier)).length);
+option($('section'),'','Все разделы');
+for(const g of groups) option($('section'),g.code,g.title+' · '+g.cases.length);
+for(const [v,t] of Object.entries({'':'Все статусы',editor:'Команды в редакторе · E2E',attention:'Ошибки и потеря покрытия',critical:'Не закрыты быстрые или критичные',regression:'Регрессии',lost:'Не перепроверено',unresolved:'Без подтверждения исправления',fixed:'Исправлено',changed:'Новые и изменённые',...statusText})) option($('filter'),v,t);
+let active=empty(), reference=null;
+function snapshot(){
+ const results={};
+ for(const c of tests){const r=active.results[c.id];results[c.id]={spec:c.spec,status:outcome(active,c),note:r?.spec===c.spec?r.note:''}}
+ return {...active,results,exportedAt:new Date().toISOString()};
+}
+function saveLocal(){
+ try{localStorage.setItem(storageKey,JSON.stringify({active,reference,suite:$('suite').value}));$('autosave').textContent='Черновик сохранён в этом браузере'}
+ catch{$('autosave').textContent='Автосохранение недоступно. Сохраните JSON.'}
+}
+function loadMeta(){
+ for(const key of fields) $(key).value=active[key];
+ $('hash').textContent=active.hash?active.binary+' · SHA-256 '+active.hash:'';
+}
+function showReference(){
+ $('clearBase').hidden=!reference;
+ $('reference').textContent=reference?'Эталон · '+[reference.build,reference.engine,reference.fixture,reference.hash.slice(0,12)].filter(Boolean).join(' · '):'Эталон не выбран. Можно начать первый прогон.';
+ const issues=[];
+ if(reference){
+  if(active.hash && reference.hash===active.hash)issues.push('У обеих сборок совпадает SHA-256.');
+  if(active.fixture && reference.fixture && active.fixture!==reference.fixture)issues.push('Сцены различаются. Сверьте входные данные.');
+  if(active.engine && reference.engine && active.engine!==reference.engine)issues.push('Конфигурации движка различаются.');
+  const ids=new Set(tests.map(t=>t.id)),removed=Object.keys(reference.results).filter(id=>!ids.has(id));
+  if(removed.length)issues.push('В текущей матрице отсутствуют '+removed.join(', ')+'.');
+ }
+ $('notice').textContent=issues.join(' ');
+}
+for(const key of fields) $(key).oninput=()=>{active[key]=$(key).value;showReference();showReview();saveLocal()};
+function inSuite(c){return $('suite').value.includes(c.tier) && (!$('section').value || $('section').value===c.g.code)}
+function matches(c){
+ const f=$('filter').value;
+ const result=outcome(active,c),change=delta(c,active,reference);
+ const ok=!f||result===f||change===f||(f==='editor'&&active.editorTests?.includes(c.id))||
+   (f==='attention'&&(['blocked','fail'].includes(result)||['lost','unresolved'].includes(change)))||
+   (f==='critical'&&'SK'.includes(c.tier)&&result!=='pass');
+ return ok && inSuite(c) && c.search.includes($('query').value.toLowerCase().trim());
+}
+function showReview(){
+ const box=$('review'),body=$('reviewBody'),title=$('reviewTitle');
+ box.hidden=!Object.keys(active.results).length;
+ if(box.hidden)return;
+ const r=ARTIST_RUNS.review(active,reference),rows=r.groups;
+ const labels={passed:'Матрица пройдена',failed:'Обнаружены ошибки',stopped:'Проверка прервана',incomplete:'Проверка неполная'};
+ const tone={passed:'pass',failed:'fail',stopped:'fail',incomplete:'blocked'};
+ const urgent=rows.filter(g=>g.priority<=1).length;
+ title.replaceChildren(element('b',tone[r.verdict],labels[r.verdict]),element('span','soft',
+   'Ошибки или блокировки — '+urgent+' · изменён код — '+rows.filter(g=>g.direct.length).length+' · изменены только зависимости — '+rows.filter(g=>g.files.length&&!g.direct.length).length));
+ body.replaceChildren();
+ if(active.editorTests)body.append(element('p','','Команды в редакторе · пройдено '+r.editorPassed+' из '+r.editorTotal+' проверок E2E. Включены в общий счётчик.'));
+ if(r.criticalOpen.length)body.append(element('p','blocked','Быстрые и критичные проверки · не закрыто '+r.criticalOpen.length+' из '+r.criticalTotal));
+ if(active.interrupted)body.append(element('p','fail',active.interrupted));
+ if(r.issues.length)body.append(element('p','blocked',r.issues.join(' · ')));
+ if(r.removed.length)body.append(element('p','fail','Нет в новом каталоге — '+r.removed.join(', ')));
+ if(r.common.length)body.append(element('p','blocked','Общие файлы сборки изменились — '+r.common.join(', ')));
+ if(active.inventory)body.append(element('p','soft','Проверены исходники Dev и Release · SHA-256 Release '+active.inventory.release));
+ body.append(element('p','soft','Зелёный — пройдено, голубой — частично, серый — нет проверки. Выберите строку для перехода к сценариям.'));
+ for(const g of rows){
+  const b=element('button','groupLine'),name=element('span'),count=element('span'),bar=element('div','track');
+  name.append(element('b','',g.code),document.createTextNode(g.title));
+  count.append(element('small','',g.passed+' из '+g.selected+' · частично '+g.partial.length),bar);
+  for(const n of [g.passed,g.failed.length,g.blocked.length,g.partial.length,g.na.length]){
+   const part=element('i');part.style.width=(100*n/g.selected)+'%';bar.append(part);
+  }
+  const messages=[];
+  for(const [key,label] of [['regressions','Регрессии'],['failed','Ошибки'],['lost','Потеря покрытия'],['unresolved','Не перепроверены ошибки'],['blocked','Заблокировано'],['changed','Новые условия']]){
+   const ids=g[key].filter(id=>key!=='failed'||!g.regressions.includes(id));
+   if(ids.length)messages.push(label+' — '+ids.slice(0,4).join(', ')+(ids.length>4?' и ещё '+(ids.length-4):''));
+  }
+  if(!messages.length)messages.push(g.critical.length?'Быстрые и критичные не закрыты — '+g.critical.length:
+    g.passed===g.selected?'Все сценарии пройдены':'Без проверки — '+g.missing.length+' · частично — '+g.partial.length);
+  const state=element('span','state '+['fail','blocked','partial','soft','pass'][g.priority],messages.join(' · '));
+  if(g.files.length){
+    const change=element('small','changes',(g.direct.length?'Изменения — ':'Зависимости — ')+g.files.slice(0,3).map(f=>f.split('/').pop()).join(', ')+(g.files.length>3?' и ещё '+(g.files.length-3):''));
+    change.title=g.files.join('\n');state.append(change);
+  }
+  b.append(name,count,state,element('span','arrow','→'));
+  b.onclick=()=>{
+   $('section').value=g.code;$('query').value='';$('suite').value='SKFDP';
+   $('filter').value=g.priority<2?'attention':'';
+   draw();document.querySelector('.filters').scrollIntoView();
+  };
+  body.append(b);
+ }
+}
+function counters(){
+ showReview();
+ const count=k=>tests.filter(c=>outcome(active,c)===k).length;
+ const stats=$('stats');stats.replaceChildren();
+ for(const [key,label,num] of [['total','всего',tests.length],['pass','пройдено',count('pass')],['partial','частично',count('partial')],['fail','ошибок',count('fail')],['regression','регрессий',tests.filter(c=>delta(c,active,reference)==='regression').length],['blocked','блокировок',count('blocked')],['na','неприменимо',count('na')],['todo','не проверено',count('todo')]]){
+  const cell=element('span',num&&['fail','regression'].includes(key)?'danger':'');
+  cell.append(element('b','',String(num)),label);stats.append(cell);
+ }
+ const track=$('track');track.replaceChildren();
+ for(const k of ['pass','fail','blocked','partial','na']){const i=element('i');i.style.width=count(k)*100/tests.length+'%';track.append(i)}
+}
+function draw(){
+ counters();showReference();
+ const root=$('list'),visible=tests.filter(matches);root.replaceChildren();
+ function updateCount(){
+ const chosen=tests.filter(inSuite);
+ const passed=chosen.filter(c=>outcome(active,c)==='pass').length;
+ $('count').textContent='Пройдено '+passed+' / '+chosen.length+' · видно '+visible.length;
+ }
+ updateCount();
+ if(!visible.length)root.append(element('div','empty','Нет проверок по выбранным условиям.'));
+ let block,last;
+ for(const c of visible){
+  if(c.g!==last){
+   last=c.g; block=element('section');const h=element('div','heading');
+   h.append(element('h2','',c.g.title),element('p','setup',c.g.setup));block.append(h);root.append(block);
+  }
+  const row=element('div','rows');row.id=c.id;
+  const name=element('div','case');name.append(element('small','',c.id+'  ·  '+tiers[c.tier]),c.title);
+  const step=element('div','step');step.append(element('span','caption','Действия'),c.steps);
+  const expected=element('div','expected');expected.append(element('span','caption','Ожидается'),c.expect);
+  const result=element('div','result'), sel=element('select'), prev=element('div','baseline');
+  for(const [v,t] of Object.entries(statusText)) option(sel,v,t);
+  sel.setAttribute('aria-label',c.id+' · результат');
+  const data=active.results[c.id];
+  const r=data?.spec===c.spec?data:{spec:c.spec,status:'todo',note:''};
+  sel.value=r.status;
+  const details=element('details','note'),input=element('textarea');input.rows=2;input.placeholder='Факт, лог, время…';input.value=r.note;
+  input.setAttribute('aria-label',c.id+' · комментарий');
+  const summary=element('summary','',r.note?'Комментарий •':'Комментарий');details.append(summary,input);
+  const repaint=()=>{
+   const state=delta(c,active,reference);
+   row.classList.toggle('alert',state==='regression');
+   sel.className=sel.value;
+   prev.className='baseline '+(state==='regression'?'fail':state==='fixed'?'pass':state==='lost'?'blocked':'soft');
+   const label={regression:'Регрессия',fixed:'Исправлено',lost:'Потеря покрытия',unresolved:'Не подтверждено исправление',changed:'Новый сценарий или изменены условия'}[state]||'';
+   prev.textContent=reference?[label,state==='changed'?'':'Эталон · '+statusText[outcome(reference,c)],reference.results[c.id]?.note].filter(Boolean).join('\n'):'';
+  };
+  sel.onchange=()=>{
+   r.status=sel.value; active.results[c.id]=r;saveLocal();repaint();counters();updateCount();
+   if(['fail','blocked','na'].includes(r.status))details.open=true;
+   if(!matches(c))draw();
+  };
+  input.oninput=()=>{r.note=input.value;active.results[c.id]=r;summary.textContent=r.note?'Комментарий •':'Комментарий';saveLocal()};
+  result.append(sel,prev,details);row.append(name,step,expected,result);block.append(row);repaint();
+ }
+}
+function resetFilters(suite='SKFDP'){ $('suite').value=suite;$('section').value='';$('filter').value='';$('query').value='';draw() }
+for(const id of ['suite','section','filter']) $(id).onchange=()=>{draw();if(id==='suite')saveLocal()};
+$('clearBase').onclick=()=>{reference=null;$('filter').value='';draw();saveLocal()};
+$('query').oninput=draw;$('all').onclick=()=>{resetFilters();saveLocal()};
+function download(ext,content,type){
+ const url=URL.createObjectURL(new Blob([content],{type})),a=element('a');
+ a.href=url;a.download='artist-tools-'+active.build.trim().replace(/[^\p{L}\d._-]+/gu,'-')+(active.hash?'-'+active.hash.slice(0,10):'')+'.'+ext;
+ a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+function named(){if(active.build.trim())return true;$('notice').textContent='Укажите уникальный номер текущей сборки.';$('build').focus();return false}
+function saveJSON(){if(!named())return false;download('json',JSON.stringify(snapshot(),null,2),'application/json');return true}
+$('save').onclick=saveJSON;
+$('csv').onclick=()=>{
+ if(!named())return;
+ const rows=[['Сборка','SHA-256','Движок','Сцена','Исполнитель','ID','Набор','Раздел','Условия','Функция','Действия','Ожидается','Эталон','Было','Стало','Сравнение','Комментарий']];
+ for(const c of tests)rows.push([active.build,active.hash,active.engine,active.fixture,active.tester,c.id,tiers[c.tier],c.g.title,c.g.setup,c.title,c.steps,c.expect,reference?.build||'',reference&&delta(c,active,reference)!=='changed'?statusText[outcome(reference,c)]:'',statusText[outcome(active,c)],delta(c,active,reference),active.results[c.id]?.spec===c.spec?active.results[c.id].note:'']);
+ const cell=v=>'"'+(/^\s*[=+@-]/.test(v)?"'":'')+String(v).replaceAll('"','""')+'"';
+ download('csv','\uFEFF'+rows.map(row=>row.map(cell).join(';')).join('\r\n'),'text/csv;charset=utf-8');
+};
+$('next').onclick=()=>{
+ if(!named())return;
+ if(!Object.values(active.results).some(r=>r.status!=='todo')){ $('notice').textContent='Сначала отметьте результаты проверок.';return; }
+ if(!confirm('Сохранить текущий прогон в JSON и сделать его эталоном? Для новой сборки все проверки будут пустыми.'))return;
+ saveJSON(); reference=snapshot();active={...empty(),engine:active.engine,fixture:active.fixture,tester:active.tester};
+ loadMeta();resetFilters('S');saveLocal();$('build').focus();
+};
+let importBase=false;
+function choose(base){importBase=base;$('jsonFile').value='';$('jsonFile').click()}
+$('openBase').onclick=()=>choose(true);$('openCurrent').onclick=()=>choose(false);
+$('jsonFile').onchange=async e=>{
+ const file=e.target.files[0];if(!file)return;
+ try{
+  const run=parseRun(JSON.parse((await file.text()).replace(/^\uFEFF/,'')));
+  if(!run.build.trim())throw Error('В файле отсутствует номер сборки.');
+  if(importBase)reference=run;
+  else{
+   if((active.build||Object.keys(active.results).length)&&!confirm('Заменить текущий черновик результатами из файла?'))return;
+   const outdated=tests.filter(c=>run.results[c.id]&&run.results[c.id].spec!==c.spec).length;
+   if(outdated&&!confirm('Изменились условия '+outdated+' проверок. Их нужно пройти заново. Продолжить?'))return;
+   active=run;loadMeta();
+  }
+  resetFilters();saveLocal();
+ }catch(err){$('notice').textContent='Ошибка импорта. '+err.message}
+};
+$('pickDll').onclick=()=>{$('dllFile').value='';$('dllFile').click()};
+$('dllFile').onchange=async e=>{
+ const file=e.target.files[0];if(!file)return;
+ try{
+  const run=active,bytes=await crypto.subtle.digest('SHA-256',await file.arrayBuffer());
+  if(run!==active)return;
+  const hash=Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
+  if(active.hash&&active.hash!==hash&&Object.keys(active.results).length)throw Error('Для другой DLL начните новую сборку, чтобы не перенести старые отметки.');
+  active.hash=hash;active.binary=file.name;if(!active.build)active.build=file.name+' · '+hash.slice(0,10);
+  loadMeta();showReference();showReview();saveLocal();
+ }catch(err){$('notice').textContent=err.message}
+};
+function restore(raw,label){
+ const saved=JSON.parse(raw);
+ const candidate=parseRun(saved.active),base=saved.reference?parseRun(saved.reference):null;
+ active=candidate;reference=base;
+ if(Object.hasOwn(suites,saved.suite))$('suite').value=saved.suite;
+ $('autosave').textContent=label;
+}
+let restored=false;
+try{
+ const raw=localStorage.getItem(storageKey);
+ if(raw){restore(raw,'Открыт локальный черновик');restored=true}
+}catch{$('autosave').textContent='Черновик недоступен. Используйте JSON.'}
+if(!restored && $('embedded'))restore($('embedded').textContent,'Открыт отчёт MCP');
+$('review').open=!!$('embedded');
+loadMeta();draw();
+</script>
+</body></html>

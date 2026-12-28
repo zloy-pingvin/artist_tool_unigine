@@ -1,7 +1,9 @@
 #pragma once
 
 #include "CurveEditor.h"
+#include "PreviewVisibility.h"
 #include "MeshBender.h"
+#include "RoadTerrain.h"
 
 #include <UnigineCallback.h>
 #include <UnigineDecals.h>
@@ -13,7 +15,10 @@
 
 #include <QByteArray>
 #include <QHash>
+#include <QJsonObject>
 #include <QPair>
+#include <QPointF>
+#include <optional>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -24,7 +29,10 @@
 namespace ArtistTool
 {
 
+struct CurveParent;
+
 struct PieceState;
+class SetPiecesAction;
 
 // Where a height of the ground was measured: x, y and, for a raycast, z, in mm.
 using GroundKey = QPair<QPair<qint64, qint64>, qint64>;
@@ -39,7 +47,13 @@ enum RoadOutput
 	// A ready mesh of the project (a kerb, a fence, a guard rail) laid along the curve
 	// again and again, every copy bent to follow it (ObjectMeshStatic).
 	ROAD_OUTPUT_BENT,
+	ROAD_OUTPUT_TERRAIN,
 };
+
+inline bool isDecalOutput(RoadOutput output)
+{
+	return output == ROAD_OUTPUT_DECAL || output == ROAD_OUTPUT_TERRAIN;
+}
 
 // What a mesh of a bent road is: a part of the pattern repeated along the curve, or
 // the one put once at its start or at its end.
@@ -86,6 +100,10 @@ enum RoadView
 	ROAD_VIEW_COLOR_G,
 	ROAD_VIEW_COLOR_B,
 	ROAD_VIEW_COLOR_RGB,
+	// Append new modes to preserve saved view IDs regardless of dropdown order.
+	ROAD_VIEW_MARGIN,
+	ROAD_VIEW_ROAD,
+	ROAD_VIEW_TERRAIN,
 };
 
 // How the green channel of the vertex colors goes along the road.
@@ -103,6 +121,17 @@ struct RoadSettings
 {
 	// Width of the road, in units.
 	float width{4.0f};
+	TerrainMode terrain_mode{TerrainMode::Auto};
+	QString terrain_layer;
+	bool new_terrain_layer{false}; // Explicit New LMap, distinct from an unassigned road.
+	void resolveTerrainLayer();
+	RoadSmoothing smoothing;
+	RoadSurface surface;
+	bool cut_clusters{false};
+	bool cut_clutter{false};
+	int cut_bit{30};
+	float cut_margin{0.0f};
+	float cut_height{2.0f};
 	// Strips of the grid across the road. More strips let the road follow the bumps
 	// of the ground under it.
 	int columns{4};
@@ -158,11 +187,19 @@ struct RoadSettings
 	// How big the spots of the noise of B are, in units: vertices closer than that get
 	// close values. 0 - every vertex its own.
 	float color_noise_size{0.0f};
+	float color_noise_clip{0.0f}; // B noise threshold in percent, before vertex interpolation.
 	// The longest one piece of the road may be, in units; a longer road is cut into
 	// pieces, each a node and a mesh of its own. 0 - the road is one piece. The default
 	// depends on the output: RoadBuilder::defaultPieceLength().
 	float piece_length{100.0f};
 	RoadOutput output{ROAD_OUTPUT_MESH};
+	bool usesSurfaceProfile() const { return output == ROAD_OUTPUT_TERRAIN && surface.enabled; }
+	bool hasTerrainEffect() const { return terrain_mode != TerrainMode::Off || usesSurfaceProfile(); }
+	bool usesTerrainLayer() const { return output == ROAD_OUTPUT_TERRAIN && hasTerrainEffect(); }
+	bool usesColorMasks() const
+	{
+		return (vertex_colors && output != ROAD_OUTPUT_BENT) || usesSurfaceProfile();
+	}
 	// The depth a decal is projected to, in units: how far below its mesh it still
 	// lies on what is there.
 	float decal_depth{2.0f};
@@ -195,6 +232,8 @@ struct RoadSettings
 	// Folder of the project the meshes of the road are saved to, empty - the default
 	// one (see RoadBuilder::defaultFolder()).
 	QString folder;
+
+	QJsonObject presetJson() const;
 };
 
 // A road found in the world.
@@ -217,16 +256,33 @@ struct RoadGrid
 	QVector<Unigine::Math::Vec3> vertices;
 	QVector<Unigine::Math::vec3> normals;
 	QVector<Unigine::Math::vec2> uvs;
-	QVector<Unigine::Math::vec4> colors;
+	// Shared when writing vertex colors. Otherwise only the material gets white.
+	QVector<Unigine::Math::vec4> masks, colors;
+	QVector<double> color_along, color_across;
+	Unigine::Math::vec4 surfaceWeights(double along, double across) const;
 	// The station each piece of the road starts at; it ends at the start of the next
 	// one, the last one at the last station.
 	QVector<int> piece_starts;
 	double length{0.0};
 
+	// Offset the cutout on both sides. False when no width remains.
+	void insertCutTransitions(double margin);
+	bool applyCutMargin(double margin);
+	// Positions only, for the invisible MeshClutter decal.
+	RoadGrid clutterRibbon(double height, bool closed, QVector<int> *source_rows = nullptr, double margin = 0) const;
 	bool isEmpty() const { return stations < 2 || columns < 1; }
 	int index(int station, int column) const { return station * (columns + 1) + column; }
 	int pieceEnd(int piece) const { return piece + 1 < piece_starts.size() ? piece_starts[piece + 1] : stations - 1; }
 	int numTriangles() const { return isEmpty() ? 0 : (stations - 1) * columns * 2; }
+};
+
+// The two strips between the road and cutout edges, in world space.
+struct RoadMarginPreview
+{
+	using Line = QPair<Unigine::Math::Vec3, Unigine::Math::Vec3>;
+	QVector<Line> outline, inner_edges, sections, hatching;
+	void build(const RoadGrid &road, const RoadGrid &mask, double margin, bool closed,
+		const QVector<int> &ribbon_rows = {});
 };
 
 // One bent copy: which mesh (an index into RoadSettings::bend_parts), where along the
@@ -314,6 +370,7 @@ public:
 	// editor. False if there is no such road any more.
 	bool selectRoad(int root_id);
 	int getRoadId() const;
+	Unigine::Vector<Unigine::NodePtr> focusNodes() const;
 
 	bool hasRoad() const;
 	QString getRoadName() const;
@@ -327,10 +384,7 @@ public:
 	// The road has a generated mesh that was made for other points or settings.
 	bool isOutdated() const;
 
-	// The node new roads (and the copies of roads) are put into; none - the root of the
-	// world. It can not be a part of a road.
-	bool setParentNode(const Unigine::NodePtr &node);
-	Unigine::NodePtr getParentNode() const;
+	static const CurveParent curveParent;
 
 	// A new road with these settings becomes the current one.
 	void createRoad(const RoadSettings &settings);
@@ -347,6 +401,9 @@ public:
 	// the road; with Ctrl it is a corner. A road made by createRoad() that is left
 	// without points when this is turned off is removed.
 	void setAddingPoints(bool adding);
+	void setProfileCapture(int layer, bool masks = true);
+	int profileCaptureLayer() const { return capture_layer_; }
+	bool hasProfileStart() const { return profile_start_.has_value(); }
 	bool isAddingPoints() const { return editor_.isAddingPoints(); }
 
 	const RoadSettings &getSettings() const { return settings_; }
@@ -354,7 +411,10 @@ public:
 	// current one, an undo puts old ones back): the page shows them then even in the
 	// field being typed in.
 	int getSettingsRevision() const { return settings_revision_; }
-	void setSettings(const RoadSettings &settings);
+	void setSettings(const RoadSettings &settings, bool merge = true);
+	// A snapshot for both the project library and Copy/Paste.
+	QJsonObject presetSettings() const;
+	QString applyPreset(const QJsonObject &preset);
 	// Puts the settings of the road back to their defaults. Its material, folder and
 	// "closed" stay: they are not how the road looks but what it is.
 	void resetSettings();
@@ -440,7 +500,14 @@ public:
 	// road over a heavy scene.
 	void setSnapAfterRelease(bool on) { snap_after_release_ = on; }
 	// What is drawn over the road in the viewport.
-	void setView(RoadView view) { view_ = view; }
+	void setView(RoadView view);
+	void refreshTerrain();
+	QString terrainSummary() const;
+	std::optional<QPointF> terrainAnchor() const;
+	// Only the checked fields are overridden. An unset point follows the road.
+	Qt::CheckState selectedSmoothing(RoadSmoothing &values) const;
+	void setSmoothingOverride(bool enabled);
+	void setSmoothing(double RoadSmoothing::*field, double value, bool points);
 	// While on, the generated pieces of the road are hidden while they are out of date
 	// (the curve or the settings have changed since Generate): the grid or the preview
 	// of the new mesh is not mixed up with the old one. They are shown again when the
@@ -459,7 +526,7 @@ public:
 
 	// Builds the mesh of the road, saves it to the project and replaces the pieces
 	// that are in "mesh" with the new ones. Can be undone (the files stay).
-	bool generate();
+	bool generate(int new_map_resolution = 0);
 
 	// Called when the road, the selection of points or the settings change.
 	std::function<void()> on_changed;
@@ -471,17 +538,23 @@ protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+	const struct CutoutFixture *cutout_fixture_{};
+#endif
 	Unigine::NodePtr mesh_node() const;
 	bool take_material(const Unigine::MaterialPtr &material);
 	void apply_material(const Unigine::MaterialPtr &material);
 	// The projection depth and the distances of the settings, to the decal pieces; the
 	// distances to the mesh pieces and the preview too.
-	void apply_decal_settings();
+	void apply_decal_settings(SetPiecesAction *pieces = nullptr);
 	// The visible and the fade distance of the settings, to the surfaces of a mesh piece
 	// (or of the preview); a bent mesh keeps the LOD distances of its asset within them.
 	void apply_distances(const Unigine::ObjectPtr &object) const;
 
-	void set_road(const Unigine::NodePtr &root);
+	friend struct RoadCutout;
+	void set_road(const Unigine::NodePtr &root, bool build_preview = true);
+	bool prepare_generation_grid();
 	// A name no road of the world has, made from 'base'.
 	QString unique_road_name(const QString &base) const;
 	// The current road is gone from the world by the tool: it is forgotten and the list
@@ -490,18 +563,33 @@ private:
 	void load_settings();
 	// Writes the settings into the road as a step of the undo history ('undoable'),
 	// or right away for a road being made.
+	void update_settings(const RoadSettings &settings, SetPiecesAction *pieces = nullptr);
 	void save_settings(bool undoable = true, bool merge = true);
 
 	// Everything the grid depends on. 'as_saved': with the points as the world file keeps
 	// them (a saved number is rounded), which is what a generated road remembers: the world
 	// saved and opened again gives the same bytes.
-	QByteArray snapshot(bool as_saved = false) const;
+	// Pass a separate filter key for viewport updates. Saved hashes always
+	// include smoothing for Decal + Terrain.
+	QByteArray snapshot(bool as_saved = false, QByteArray *filter = nullptr) const;
+	void update_grid_hashes();
 	// 'on_ground' off: the grid is not put on the ground, which is much faster - for
 	// the frames a point is being moved in.
 	void rebuild_grid(bool on_ground = true);
-	// The height of the ground under each of the points, NO_GROUND where there is none
-	// (see no_ground() in RoadBuilder.cpp: not a NaN).
-	// What was found once is remembered (see ground_cache_).
+	void update_grid(bool mouse_held);
+	void apply_surface_profile();
+	static constexpr int FETCH_BATCH = 4096;
+	static constexpr char POINT_TERRAIN_DATA[] = "artist_tool_road_smoothing";
+	static QByteArray smoothing_data(const RoadSmoothing &settings);
+	static RoadSmoothing point_smoothing(const Unigine::NodePtr &node, const RoadSmoothing &fallback);
+	void prepare_terrain();
+	void update_terrain(bool mouse_held);
+	bool measure_terrain();
+	bool generating_terrain_{};
+	void capture_profile_point(const Unigine::Math::Vec3 &point);
+	void fetch_terrain(const QVector<Unigine::Math::Vec3> &points, QVector<double> &heights,
+		int first, int size, const QVector<int> *indices = nullptr, RoadSurface::MaskSamples *masks = nullptr) const;
+	// ground_cache_ stores a height or NO_GROUND for each queried position.
 	void ground_heights(const QVector<Unigine::Math::Vec3> &points, QVector<double> &heights) const;
 
 	// The copies of the bent mesh along the curve (the Bent Mesh output).
@@ -527,7 +615,8 @@ private:
 	Unigine::MeshPtr make_road_mesh(int piece, Unigine::Math::Vec3 &pivot) const;
 	// The mesh of the rows [first, last] of the grid; without the collision data for a
 	// preview.
-	Unigine::MeshPtr make_grid_mesh(int first, int last, Unigine::Math::Vec3 &pivot, bool collision) const;
+	Unigine::MeshPtr make_grid_mesh(int first, int last, Unigine::Math::Vec3 &pivot, bool collision, const RoadGrid *mask = nullptr) const;
+	void rebuild_cutout();
 	// The material a new piece of the kind gets, as the preview shows it: the one of the
 	// pieces of that kind the road has (it may be given by hand), else the one of the road
 	// if it suits, else the base one.
@@ -555,10 +644,13 @@ private:
 	void report(int level, const QString &text) const;
 
 	Unigine::NodePtr root_;
-	Unigine::NodePtr parent_;
 	RoadSettings settings_;
 	CurveEditor editor_;
 	RoadGrid grid_;
+	QVector<Unigine::Math::vec3> midpoint_normals_;
+	RoadGrid cutout_;
+	RoadGrid clutter_ribbon_;
+	RoadMarginPreview margin_preview_;
 	RoadBend bend_;
 	// The meshes to bend by the files they are loaded from, and the errors of those
 	// that could not be.
@@ -572,8 +664,7 @@ private:
 	// The preview is made anew only when the road changes.
 	bool preview_dirty_{false};
 	bool hide_outdated_{true};
-	// The pieces hidden by update_hidden_pieces(), by ID.
-	QVector<int> hidden_pieces_;
+	PreviewVisibility hidden_pieces_;
 	// What the grid was last built for, and the hash a road generated for it has: that
 	// of snapshot(true), or the one of the plain snapshot() of a road generated by the
 	// builds before.
@@ -585,9 +676,19 @@ private:
 	bool grid_draft_{false};
 	bool snap_after_release_{false};
 	RoadView view_{ROAD_VIEW_GRID};
+	RoadTerrainPreview terrain_;
+	// While the shoulders are being sampled, keep drawing the last complete
+	// profile. Qt shares the arrays until the working copy changes.
+	RoadTerrainPreview visible_terrain_;
+	bool terrain_dirty_{true};
+	bool terrain_filter_dirty_{true};
+	QByteArray terrain_filter_state_;
+	mutable QByteArray surface_signature_;
+	QString terrain_error_;
 	// The settings as last written into the road or read from it: when the road has
 	// others (an undo has put the old ones back), they are read again.
 	QByteArray saved_settings_;
+	bool damaged_settings_{false};
 	int settings_revision_{0};
 	// The heights of the ground found so far, by the place they were measured at (in
 	// millimetres). The ground under the road does not change while its points are
@@ -596,6 +697,10 @@ private:
 	mutable Unigine::Vector<Unigine::LandscapeFetchPtr> fetches_;
 
 	bool active_{false};
+	int capture_layer_{-1};
+	bool capture_masks_{true};
+	std::optional<Unigine::Math::Vec3> profile_start_;
+	bool capture_release_{};
 	// The current road has just been made by createRoad(): if adding points to it ends
 	// with no points, it is removed.
 	bool discard_if_empty_{false};

@@ -1,0 +1,106 @@
+// Albedo highlight for the viewport (the Albedo page of the Debug tab of Artist Tools).
+// Paints surfaces whose albedo is out of the realistic range:
+// red stripes - too bright, blue stripes - too dark.
+// The limits are set by the plugin (brightness 0-255, sRGB).
+
+BaseMaterial artist_tool_albedo_check <preview_hidden=1 var_prefix=var texture_prefix=tex>
+{
+	Texture src_color <source=procedural internal=true>
+	Texture gbuffer_albedo <source=gbuffer_albedo internal=true>
+	Texture gbuffer_shading <source=gbuffer_shading internal=true>
+	Texture gbuffer_normal <source=gbuffer_normal internal=true>
+	Texture opacity_depth <source=opacity_depth internal=true>
+
+	Group "Albedo check"
+	{
+		Slider dark_limit = 30.0 <min=0.0 max=255.0>
+		Slider bright_limit = 240.0 <min=0.0 max=255.0>
+		Slider metal_limit = 180.0 <min=0.0 max=255.0>
+		Slider strength = 0.8 <min=0.0 max=1.0>
+		// Water and wet surfaces (glossy non-metals) are dark on purpose: skipped below
+		// this roughness. 0 - nothing is skipped.
+		Slider wet_roughness = 0.2 <min=0.0 max=1.0>
+	}
+
+	Pass albedo_check
+	{
+		Fragment =
+		#{
+			#include <core/materials/shaders/render/common.h>
+
+			STRUCT_FRAG_BEGIN
+				INIT_COLOR(float4)
+			STRUCT_FRAG_END
+
+			float zpToLinear(float c)
+			{
+				return c <= 0.04045f ? c / 12.92f : pow((c + 0.055f) / 1.055f, 2.4f);
+			}
+
+			float zpToSrgb(float c)
+			{
+				c = saturate(c);
+				return c <= 0.0031308f ? c * 12.92f : 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
+			}
+
+			MAIN_FRAG_BEGIN(FRAGMENT_IN)
+
+				OUT_COLOR = TEXTURE_BIAS_ZERO(tex_src_color, IN_UV);
+
+				// Sky and empty space have no albedo to check.
+				float depth = TEXTURE_BIAS_ZERO(tex_opacity_depth, IN_UV).r;
+				if (depth > 0.0f && depth < 1.0f)
+				{
+					// The G-buffer keeps albedo as sRGB, the way a paint program shows it.
+					float3 albedo = TEXTURE_BIAS_ZERO(tex_gbuffer_albedo, IN_UV).rgb;
+					float metalness = TEXTURE_BIAS_ZERO(tex_gbuffer_shading, IN_UV).r;
+					float roughness = TEXTURE_BIAS_ZERO(tex_gbuffer_normal, IN_UV).a;
+					bool wet = metalness < 0.5f && roughness < var_wet_roughness;
+
+					float lum = 0.2126f * zpToLinear(albedo.r)
+						+ 0.7152f * zpToLinear(albedo.g)
+						+ 0.0722f * zpToLinear(albedo.b);
+					float value = zpToSrgb(lum) * 255.0f;
+
+					float3 tint = float3(0.0f, 0.0f, 0.0f);
+					float hit = 0.0f;
+					if (wet)
+					{
+					}
+					else if (metalness >= 0.5f)
+					{
+						if (value < var_metal_limit)
+						{
+							tint = float3(0.1f, 0.35f, 1.0f);
+							hit = 1.0f;
+						}
+					}
+					else if (value < var_dark_limit)
+					{
+						tint = float3(0.1f, 0.35f, 1.0f);
+						hit = 1.0f;
+					}
+					else if (value > var_bright_limit)
+					{
+						tint = float3(1.0f, 0.1f, 0.1f);
+						hit = 1.0f;
+					}
+
+					// Diagonal stripes, so a mark never looks like a real blue or red object.
+					float stripe = frac((IN_POSITION.x + IN_POSITION.y) / 16.0f) < 0.5f ? 1.0f : 0.55f;
+					OUT_COLOR.rgb = lerp(OUT_COLOR.rgb, tint, toFloat3(hit * stripe * var_strength));
+				}
+
+			MAIN_FRAG_END
+		#}
+	}
+
+	Expression RENDER_CALLBACK_END_POST_MATERIALS =
+	#{
+		Texture source = engine.render.getTemporaryTexture(engine.render_state.getScreenColorTexture());
+		source.copy(engine.render_state.getScreenColorTexture());
+		setTexture("src_color", source);
+		renderPassToTexture("albedo_check", engine.render_state.getScreenColorTexture());
+		engine.render.releaseTemporaryTexture(source);
+	#}
+}

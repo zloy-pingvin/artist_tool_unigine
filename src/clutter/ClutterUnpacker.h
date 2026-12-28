@@ -9,8 +9,10 @@
 #include <UnigineVector.h>
 #include <UnigineWorlds.h>
 
+#include <QByteArray>
 #include <QObject>
 #include <QString>
+#include <QTimer>
 
 #include <functional>
 
@@ -83,32 +85,30 @@ signals:
 	void finished(int succeeded, int failed, int instances, bool canceled);
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
 	void process_next();
 	void node_done(bool ok, int instances);
 	void finish_all(bool canceled);
 	void report_progress(float current_fraction, const QString &status);
 	bool confirm_count(const Unigine::NodePtr &node, int instances);
 
-	int unpack_mesh_clutter(const Unigine::NodePtr &node);
-	int unpack_mesh_cluster(const Unigine::NodePtr &node);
-	int build_mesh_instances(const Unigine::NodePtr &node, const char *mesh_path,
-		const Unigine::Vector<Unigine::Math::Mat4> &transforms);
+	int unpack_mesh_instances(const Unigine::NodePtr &node);
 
 	bool begin_world_clutter_bake(const Unigine::NodePtr &node);
 	Unigine::Math::Vec3 attach_bake_camera(const Unigine::NodePtr &node);
 	void detach_bake_camera();
 	void bake_tick();
-	// The world is saved while a clutter is being baked: it is saved with the settings the
-	// clutter had before the bake, and gets those of the bake back after.
-	void before_world_save(const char *path);
-	void after_world_save(const char *path);
 	void finish_world_clutter_bake();
-	void restore_bake_state(bool restore_enabled);
+	void restore_bake_state();
 
 	Unigine::NodePtr make_root(const Unigine::NodePtr &source) const;
 	void commit_result(const Unigine::NodePtr &source, const Unigine::NodePtr &root);
 
 	bool busy_{false};
+	QTimer dispatch_;
+	quint64 batch_{0};
 	UnpackOptions options_;
 	ConfirmFunc confirm_;
 
@@ -133,16 +133,12 @@ private:
 
 		Phase phase{PHASE_IDLE};
 		int frames{0};
-		bool disabled_by_bake{false};
 		bool saved_force_streaming{false};
-		int saved_spawn_rate{1};
-		float saved_visible_distance{0.0f};
-		// What the bake set on the clutter.
-		int bake_spawn_rate{1};
-		// The frames the cells are spawned over.
 		int spawn_frames{30};
-		float bake_visible_distance{0.0f};
-		Unigine::WorldClutterPtr clutter;
+		Unigine::WorldClutterPtr source;
+		QByteArray source_state;
+		Unigine::Math::Mat4 source_transform;
+		Unigine::WorldClutterPtr clutter; // Isolated, unsaved copy used to generate cells.
 		Unigine::HashSet<int> stale_ids;
 
 		// Temporary camera looking at the clutter and the cameras it replaced.

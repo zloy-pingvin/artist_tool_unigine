@@ -1,5 +1,6 @@
 #include "IconBrowserPage.h"
 #include "UiHelpers.h"
+#include "ArtistStyle.h"
 
 #include <UnigineEngine.h>
 
@@ -95,7 +96,7 @@ IconBrowserPage::IconBrowserPage(QWidget *parent)
 	layout->addWidget(description);
 
 	QHBoxLayout *filters = new QHBoxLayout;
-	source_ = new QComboBox;
+	source_ = new ArtistStyle::Picker;
 	source_->addItem(QString::fromUtf8("All"), SOURCE_ALL);
 	source_->addItem(QString::fromUtf8("Editor"), SOURCE_EDITOR);
 	source_->addItem(QString::fromUtf8("Qt standard"), SOURCE_QT);
@@ -189,11 +190,6 @@ IconBrowserPage::IconBrowserPage(QWidget *parent)
 
 	apply_icon_size();
 	update_info();
-}
-
-QString IconBrowserPage::pluginIconsDir()
-{
-	return ArtistTool::pluginIconsDir();
 }
 
 void IconBrowserPage::showEvent(QShowEvent *event)

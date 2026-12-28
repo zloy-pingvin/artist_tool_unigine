@@ -41,6 +41,8 @@ struct SurfaceFilter
 	// is behind it (a road laid onto the terrain under the rocks). Off: it blocks the
 	// ray, and the hit is "not allowed".
 	bool look_through{false};
+	// Match Cluster Paint's geometry queries for a brush projected onto a surface.
+	bool cluster_paint{false};
 };
 
 // The kind of an object in the filter (SurfaceFilter::Type); 0 if the filter does not know it.
@@ -64,6 +66,8 @@ struct SurfaceHit
 	Unigine::Math::vec3 normal{0.0f, 0.0f, 1.0f};
 	// What was hit.
 	Unigine::ObjectPtr object;
+	// Its surface that was hit.
+	int surface{-1};
 };
 
 // Editor viewports are widgets of the "ViewportWindowScene" class. Other render
@@ -73,6 +77,8 @@ bool isViewportWidget(const QWidget *widget);
 QWidget *findViewportWidget(QObject *watched);
 // The editor viewport shown in the widget.
 ::UnigineEditor::ViewportWindowPtr matchViewport(const QWidget *widget);
+// The render area inside the viewport, if available.
+const QWidget *viewportSceneWidget(const QWidget *viewport);
 // A point of the viewport widget in the pixels of the picture rendered inside it, a little
 // smaller than the widget: the coordinates getWidth() and getHeight() of its viewport go with.
 QPointF viewportScenePosition(const QWidget *viewport, const QPointF &position);

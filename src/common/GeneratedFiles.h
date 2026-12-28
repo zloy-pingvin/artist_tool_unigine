@@ -1,5 +1,6 @@
 #pragma once
 
+#include "UndoActions.h"
 #include <UnigineGUID.h>
 #include <UnigineMesh.h>
 #include <UnigineNode.h>
@@ -8,15 +9,39 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <vector>
+
+namespace UnigineEditor { class Action; }
 
 // The mesh files a Generate has written for a road or a line of wires: which of them are
 // still its own to write over or to remove.
 namespace ArtistTool
 {
 
-class SetFilesAction;
-class SetNodeDataAction;
-struct PieceState;
+// A failed file replay must skip all node changes, including creates and removals.
+// Road additionally validates its cluster edits before restoring files.
+class GenerationAction final : public TrackedEditorAction
+{
+public:
+	GenerationAction() = default;
+	GenerationAction(GenerationAction &&other) noexcept
+		: files(std::move(other.files)), applied_(other.applied_), steps_(std::move(other.steps_)) {}
+	MeshFileHistory files;
+	void add(::UnigineEditor::Action *step);
+	bool empty() const { return steps_.empty() && files.isEmpty(); }
+	bool ready() const;
+	void restoreNodes(bool after);
+	void apply() override {}
+	void undo() override;
+	void redo() override;
+private:
+	bool applied_{true};
+	std::vector<std::unique_ptr<::UnigineEditor::Action>> steps_;
+};
+
+QString defaultGeneratedFolder(const char *folder);
+QString generatedFolderFromDisk(const QString &absolute_path);
+bool showGeneratedAsset(const Unigine::NodePtr &root, const char *files);
 
 // The names of the data a tool keeps in the root of a road or a line about its last
 // Generate: the files (one per line), their GUIDs, the base name and the folder of the
@@ -51,7 +76,7 @@ void setGeneratedData(SetNodeDataAction *action, const Unigine::NodePtr &root, c
 // The Generate as one step of the undo history: the files written over together with the
 // pieces kept (their settings before), the kept pieces moved, the new ones in, the extra
 // ones out, and what the root remembers ('data'). Takes all the actions.
-void commitGenerate(SetFilesAction *files, const QVector<Unigine::NodePtr> &kept, const QVector<PieceState> &kept_before,
+void commitGenerate(GenerationAction &edit, const QVector<Unigine::NodePtr> &kept, const QVector<PieceState> &kept_before,
 	const QVector<Unigine::Math::Mat4> &kept_transforms, const Unigine::Vector<Unigine::NodePtr> &created,
 	const Unigine::Vector<Unigine::NodePtr> &removed, SetNodeDataAction *data);
 
@@ -66,22 +91,17 @@ QString dataPath();
 // A GUID from its text; an invalid one from an empty text.
 Unigine::UGUID guidOf(const QString &text);
 
-// Writes the meshes of the pieces to assetFile(folder, base, piece), each. The files
-// written over go into 'action' (before and after), for undo. If one can not be written,
-// the ones written so far get back what they had, the new ones are removed, 'action' is
-// deleted and set to null, and false comes back with the reason in 'error'. 'files' gets
-// the paths, 'existed' whether an asset was already there (then the engine reloads it,
-// else the asset is imported). The editor is to be kept from picking the files up on its
-// own while they are written (AssetManager::blockAutoRefresh()).
+// Write and check the whole batch before changing the first scene node.
+// The caller keeps automatic import blocked until the nodes are ready.
 bool writeMeshFiles(const QString &folder, const QString &base, const QVector<Unigine::MeshPtr> &meshes,
-	SetFilesAction *&action, QStringList &files, QVector<bool> &existed, QString &error);
+	MeshFileHistory &history, QStringList &files, QString &error);
 
 // The GUIDs of the files, in the same order, as text: the root keeps them next to the
 // paths, so that a file moved away and another one put in its place is told apart.
 QStringList fileGuids(const QStringList &paths);
 
 // The files of the list that are still those the Generate wrote: the asset at the path has
-// the GUID it had then. A list of an older build has no GUIDs: its paths are trusted.
+// the GUID it had then. Unknown GUIDs cannot prove file ownership.
 QStringList ownFiles(const QStringList &paths, const QStringList &guids);
 
 // The files of the list a node of the world outside 'root' has as its mesh: a copy of the

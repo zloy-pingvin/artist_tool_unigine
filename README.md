@@ -124,7 +124,7 @@ In **Physics Drop**, objects fall, roll, and pile up under physics that runs onl
 
 Brush and Drag are one session: pour, drag, and pour again until you click **Apply** (**Enter**). All of it is one **Ctrl+Z** step. **Space** pauses and **Esc** cancels. Switching to another tab or closing the window applies what is there.
 
-Under **On Apply**, **Result** turns new objects into **Nodes** or into a lighter **Cluster** per mesh. **Remove Hidden** takes away objects hidden inside a pile, so it looks the same with fewer objects. It is set to **Medium** for the brush and off for dragging. Such a pile is hollow, so avoid moving it afterwards.
+Under **On Apply**, **Result** turns new objects into **Nodes** or into a lighter **Cluster** per mesh. **Parent** sets the node the new objects go into, as a group of their own; by default it is the world root. **Remove Hidden** takes away objects hidden inside a pile, so it looks the same with fewer objects. It is on for the brush and off for **Drop Selected** and **Drag**, where it removes objects that were already in the scene; **Ctrl+Z** brings them back. Such a pile is hollow, so avoid moving it afterwards.
 
 **Shape** sets the form objects fall in: **Auto** uses the shapes an object already has, or else a simple shape that fits the mesh, or its hull. **Pieces** suits hollow things like buckets. **Fall on** chooses what counts as solid. The physics runs only inside a dome in front of the camera, and what is outside it stands still. Objects that fall out of the world are removed when you apply; **Ctrl+Z** brings back those that were in the scene before.
 

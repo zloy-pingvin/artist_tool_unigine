@@ -31,8 +31,6 @@ extern const char CURVE_POINT_NODE_NAME[];
 extern const char CURVE_CORNER_DATA[];
 // "1" on a point the road keeps to the height of the curve at, not to the ground.
 extern const char CURVE_OFF_GROUND_DATA[];
-// The width of a point of a road, a multiplier of its Width. None - 1.
-extern const char CURVE_WIDTH_DATA[];
 
 // The child of 'node' with the name; null if there is none.
 Unigine::NodePtr findChildNode(const Unigine::NodePtr &node, const char *name);
@@ -115,7 +113,7 @@ enum CurvePointsState
 //  - a click on a point selects it, Ctrl or Shift add it to the selection;
 //  - holding the button on a point drags it over the surfaces;
 //  - while adding points is on, a click on a surface adds a point at the end of the
-//    curve (with Ctrl - a corner one) and holding the button drags it.
+//    curve (Ctrl switches between smooth and corner) and holding the button drags it.
 // The owner gives it the events of the application (handleEvent) and calls update()
 // every frame while its tool is active.
 class CurveEditor
@@ -141,6 +139,8 @@ public:
 	void setRoot(const Unigine::NodePtr &root);
 	Unigine::NodePtr getPathNode() const;
 	void setClosed(bool closed) { closed_ = closed; }
+	void setDefaultCorner(bool corner) { default_corner_ = corner; }
+	void setSelectNewPoints(bool enabled) { select_new_points_ = enabled; }
 	// What the points are put on when they are added or dragged.
 	void setSurfaceFilter(const SurfaceFilter &filter) { filter_ = filter; }
 	// A node outside of the root the points are not put on either: the preview of
@@ -159,11 +159,18 @@ public:
 	// Ends a drag and forgets the click in progress: the tool is turned off or its
 	// curve is gone.
 	void reset();
+	// During plugin unload a drag must not create another history entry.
+	bool cancelDrag();
 	// Every frame: the point that is held follows the mouse.
 	void update();
 	// The clicks on the points of the curve, and on the surfaces while points are
 	// added. True if the event is taken by the editor and must not go further.
-	bool handleEvent(QObject *watched, QEvent *event);
+	bool handleEvent(QObject *watched, QEvent *event, int split_steps = 0,
+		const QVector<Unigine::Math::vec3> &midpoint_normals = {});
+	// A tool opting into click-to-subdivide passes the same sampling rate
+	// here and to handleEvent. The preview uses the polyline already drawn.
+	void drawSubdividePreview(const CurvePolyline &curve, int steps,
+		const QVector<Unigine::Math::vec3> &midpoint_normals) const;
 	// The points as spheres: the selected ones orange, the last one green, corners
 	// white, smooth points blue.
 	void drawPoints() const;
@@ -182,12 +189,21 @@ public:
 	bool canSubdivide() const;
 	void subdivide();
 
+	// Optional tool-specific attributes, written before the creation Undo step.
+	std::function<void(const Unigine::NodePtr &, const Unigine::NodePtr &, const Unigine::NodePtr &)> on_subdivide;
 	// Called when the points or the selection of points change.
 	std::function<void()> on_changed;
 	std::function<void(int level, const QString &text)> on_message;
 
 private:
-	Unigine::NodePtr pick_point(const Unigine::Math::Vec3 &p0, const Unigine::Math::Vec3 &p1) const;
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
+	// The viewport marker needs exactly one pair. The button also accepts longer selections.
+	QVector<int> selected_spans(bool pair_only) const;
+	void split_spans(const CurvePoints &points, const QVector<int> &spans);
+	int pick_span(QWidget *viewport, const QPointF &mouse, const CurvePolyline &curve, int steps) const;
+	Unigine::NodePtr pick_point(const Unigine::Math::Vec3 &p0, const Unigine::Math::Vec3 &p1, bool exact = false) const;
 	Unigine::NodePtr add_point(const Unigine::Math::Vec3 &position, bool corner);
 	void select_point(const Unigine::NodePtr &point, bool add_to_selection);
 	void begin_drag(const Unigine::NodePtr &point, bool is_new);
@@ -205,6 +221,8 @@ private:
 
 	Unigine::NodePtr root_;
 	bool closed_{false};
+	bool default_corner_{false};
+	bool select_new_points_{false};
 	SurfaceFilter filter_;
 	Unigine::NodePtr look_through_;
 	QVector<QByteArray> span_data_;
@@ -212,6 +230,7 @@ private:
 	// The press of the click in progress was taken by the tool; whether its release
 	// is to be kept from the editor as well.
 	bool click_taken_{false};
+	bool last_press_split_{false};
 	bool swallow_release_{false};
 
 	// The point that follows the mouse while the button that picked it is held. It

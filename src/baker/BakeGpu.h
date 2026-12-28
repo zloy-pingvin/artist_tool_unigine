@@ -6,6 +6,7 @@
 #include <UnigineTextures.h>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -106,6 +107,9 @@ void flushTransfers();
 // How many readbacks are requested and not delivered yet. Their callbacks are code of
 // the plugin: it must not be unloaded while any is left (see BakerWindow::update_busy()).
 int transfersInFlight();
+void readback(const Unigine::TexturePtr &texture, std::function<void(Unigine::ImagePtr)> receive);
+void drainOnShutdown();
+void retainModuleForShutdown(const char *reason);
 
 // Decodes the octahedral-packed gbuffer normal
 // (CPU port of core/materials/shaders/api/pack_utils.h + gbuffer.h).

@@ -1,18 +1,23 @@
 #include "UndoActions.h"
+#include "GeneratedFiles.h"
 
+#include <editor/UnigineActions.h>
 #include <editor/UnigineAssetManager.h>
+#if __has_include(<editor/UnigineWorld.h>)
+#include <editor/UnigineWorld.h>
+#endif
 
 #include <UnigineDecals.h>
-#include <UnigineEngine.h>
 #include <UnigineLog.h>
 #include <UnigineMaterials.h>
 #include <UnigineObjects.h>
 #include <UnigineRender.h>
 #include <UnigineWorld.h>
 
-#include <QDir>
-#include <QElapsedTimer>
+#include <vector>
 #include <QFile>
+#include <QJsonDocument>
+#include <QSaveFile>
 #include <QObject>
 
 #include <algorithm>
@@ -25,12 +30,86 @@ namespace ArtistTool
 
 namespace
 {
+class MoveCurveOutputAction final : public TrackedEditorAction
+{
+public:
+	MoveCurveOutputAction(const Vector<NodePtr> &nodes, const NodePtr &group)
+		: move_(nodes, group)
+	{
+		for (const auto &node : nodes)
+			ids_.append(node->getID());
+	}
 
-// How many steps of the plugin exist: in the history, or being made.
-int live_actions = 0;
+	void apply() override { move_.apply(); refreshTree(); }
+	void undo() override { move_.undo(); refreshTree(); }
+	void redo() override { move_.redo(); refreshTree(); }
 
-// A change that comes this soon after the previous one joins its step.
-const qint64 MERGE_MILLISECONDS = 1500;
+private:
+	void refreshTree() const
+	{
+		// 2.22 defers reparenting in the tree until Model::flush(), but erases
+		// parents immediately. Invalidate the old rows while both parents exist.
+		// Leave runtime visibility, world saving and originally hidden rows alone.
+		for (int id : ids_)
+		{
+			const NodePtr node = World::getNodeByID(id);
+			if (!node || !node->isShowInEditorEnabledSelf())
+				continue;
+			node->setShowInEditorEnabled(false);
+			node->setShowInEditorEnabled(true);
+		}
+	}
+
+	::UnigineEditor::ReparentNodesAction move_;
+	QVector<int> ids_;
+};
+
+class SetWorldDataAction final : public TrackedEditorAction
+{
+public:
+	SetWorldDataAction(const char *key, const QByteArray &before, const QByteArray &after)
+		: key_(key), before_(before), after_(after) {}
+
+	void apply() override { put(after_); }
+	void undo() override { put(before_); }
+	void redo() override { put(after_); }
+
+private:
+	void put(const QByteArray &value) const
+	{
+		if (value.isEmpty()) World::removeData(key_);
+		else World::setData(key_,value.constData());
+	}
+
+	const char *key_;
+	QByteArray before_, after_;
+};
+}
+
+TrackedEditorAction *moveCurveOutput(const Vector<NodePtr> &nodes, const NodePtr &group)
+{
+	return new MoveCurveOutputAction(nodes, group);
+}
+
+TrackedEditorAction *worldDataChange(const char *key, const QByteArray &value)
+{
+	if (!World::isLoaded()) return nullptr;
+	const QByteArray before(World::getData(key));
+	return before == value ? nullptr : new SetWorldDataAction(key, before, value);
+}
+
+void markEditorWorldModified()
+{
+#if __has_include(<editor/UnigineWorld.h>)
+	::UnigineEditor::World::markWorldModified();
+#else
+	// Older SDKs expose the notification through Undo instead.
+	emit Undo::instance()->worldModified();
+#endif
+}
+
+namespace
+{
 
 NodePtr node_of(int id)
 {
@@ -43,34 +122,51 @@ NodePtr node_of(int id)
 ////////////////////////////////////////////////////////////////////////////////
 // SetNodeDataAction
 ////////////////////////////////////////////////////////////////////////////////
-SetNodeDataAction::SetNodeDataAction()
-	: entries_(std::make_shared<QVector<Entry>>())
+void SetNodeDataAction::saveSettings(const NodePtr &node, const char *name, const QJsonObject &settings,
+	QByteArray &saved, bool undoable, bool merge)
 {
-	++live_actions;
-}
+	const QByteArray bytes = QJsonDocument(settings).toJson(QJsonDocument::Compact);
+	if (!undoable)
+	{
+		saved = bytes;
+		node->setData(name, saved.constData());
+		return;
+	}
 
-SetNodeDataAction::~SetNodeDataAction()
-{
-	--live_actions;
+	// Optional settings disappear from the JSON when reset. Include those keys too.
+	QJsonObject previous = QJsonDocument::fromJson(saved).object();
+	QStringList changed;
+	for (auto it = settings.constBegin(); it != settings.constEnd(); ++it)
+		if (previous.take(it.key()) != it.value())
+			changed.append(it.key());
+	changed.append(previous.keys());
+	changed.sort();
+
+	saved = bytes;
+	auto *action = new SetNodeDataAction;
+	action->merge_key_ = changed.join(QLatin1Char(','));
+	action->set(node, name, saved);
+	push(action, merge);
 }
 
 void SetNodeDataAction::set(const NodePtr &node, const char *name, const QByteArray &value)
 {
 	if (!node)
 		return;
-	for (Entry &entry : *entries_)
+	const QPair<int, QByteArray> key(node->getID(), QByteArray(name));
+	const auto found = positions_.constFind(key);
+	if (found != positions_.cend())
 	{
-		if (entry.node == node->getID() && entry.name == name)
-		{
-			entry.after = value;
-			return;
-		}
+		(*entries_)[found.value()].after = value;
+		return;
 	}
+	positions_.insert(key, entries_->size());
 	Entry entry;
-	entry.node = node->getID();
-	entry.name = name;
-	const char *before = node->getData(name);
-	entry.before = before ? QByteArray(before) : QByteArray();
+	entry.node = key.first;
+	entry.name = key.second;
+	// A missing key and a stored empty string have different meanings to hasData().
+	if (node->hasData(name))
+		entry.before = QByteArray(node->getData(name));
 	entry.after = value;
 	entries_->append(entry);
 }
@@ -85,17 +181,34 @@ bool SetNodeDataAction::isEmpty() const
 	return true;
 }
 
+bool SetNodeDataAction::matches(bool after) const
+{
+	for (const Entry &entry : *entries_)
+	{
+		const auto node = node_of(entry.node);
+		if (!node || QByteArray(node->getData(entry.name.constData())) != (after ? entry.after : entry.before))
+			return false;
+	}
+	return true;
+}
+
 void SetNodeDataAction::put(bool after) const
 {
 	for (const Entry &entry : *entries_)
 	{
 		if (const NodePtr node = node_of(entry.node))
-			node->setData(entry.name.constData(), (after ? entry.after : entry.before).constData());
+		{
+			if (!after && entry.before.isNull())
+				node->removeData(entry.name.constData());
+			else
+				node->setData(entry.name.constData(), (after ? entry.after : entry.before).constData());
+		}
 	}
 }
 
 void SetNodeDataAction::apply()
 {
+	positions_.clear(); // The ordered entries alone are needed for Undo/Redo.
 	put(true);
 }
 
@@ -111,23 +224,7 @@ void SetNodeDataAction::redo()
 
 void SetNodeDataAction::push(SetNodeDataAction *action, bool merge)
 {
-	// The last step pushed here, while it is the last one of the history: anything
-	// else that happens to the history (another step, an undo, a redo) ends it.
-	static std::weak_ptr<QVector<Entry>> last;
-	static QString last_key;
-	static QElapsedTimer last_time;
-	static bool pushing = false;
-	static QObject context;
-	static bool connected = false;
-	if (!connected)
-	{
-		connected = true;
-		QObject::connect(Undo::instance(), &Undo::activity, &context, []() {
-			if (!pushing)
-				last.reset();
-		});
-	}
-
+	static EditSeries<Entry> series;
 	if (action->isEmpty())
 	{
 		delete action;
@@ -136,9 +233,8 @@ void SetNodeDataAction::push(SetNodeDataAction *action, bool merge)
 
 	// The same data of the same nodes as the last step, right after it: that step
 	// gets the new values.
-	const std::shared_ptr<QVector<Entry>> previous = last.lock();
-	if (merge && previous && last_time.isValid() && last_time.elapsed() < MERGE_MILLISECONDS
-		&& last_key == action->merge_key_ && previous->size() == action->entries_->size())
+	const auto previous = merge ? series.previous(action->merge_key_) : nullptr;
+	if (previous && previous->size() == action->entries_->size())
 	{
 		bool same = true;
 		for (int i = 0; i < previous->size() && same; ++i)
@@ -149,35 +245,17 @@ void SetNodeDataAction::push(SetNodeDataAction *action, bool merge)
 				(*previous)[i].after = (*action->entries_)[i].after;
 			action->apply();
 			delete action;
-			last_time.restart();
-			// The step the editor has is changed behind its back: the world is told to be
-			// modified, so that it is not taken for saved.
-			emit Undo::instance()->worldModified();
+			series.continued();
 			return;
 		}
 	}
 
-	last = action->entries_;
-	last_key = action->merge_key_;
-	pushing = true;
-	Undo::apply(action);
-	pushing = false;
-	last_time.restart();
+	series.start(action, action->entries_, action->merge_key_);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 // SetMaterialsAction
 ////////////////////////////////////////////////////////////////////////////////
-SetMaterialsAction::SetMaterialsAction()
-{
-	++live_actions;
-}
-
-SetMaterialsAction::~SetMaterialsAction()
-{
-	--live_actions;
-}
-
 UGUID SetMaterialsAction::materialOf(const NodePtr &node, int surface)
 {
 	MaterialPtr material;
@@ -258,23 +336,15 @@ void SetMaterialsAction::redo()
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// SetFilesAction
+// MeshFileHistory
 ////////////////////////////////////////////////////////////////////////////////
 namespace
 {
 
-QString disk_path(const QString &file)
-{
-	QString data = QDir::fromNativeSeparators(QString::fromUtf8(Engine::get()->getDataPath()));
-	if (!data.endsWith(QLatin1Char('/')))
-		data += QLatin1Char('/');
-	return data + file;
-}
-
 // False: not read. An empty file is not the same: what is kept here is written back over the file.
 bool read_file(const QString &file, QByteArray &bytes)
 {
-	QFile in(disk_path(file));
+	QFile in(dataPath() + file);
 	if (!in.open(QIODevice::ReadOnly))
 		return false;
 	bytes = in.readAll();
@@ -283,22 +353,8 @@ bool read_file(const QString &file, QByteArray &bytes)
 
 } // namespace
 
-SetFilesAction::SetFilesAction()
+bool MeshFileHistory::before(const QString &file)
 {
-	++live_actions;
-}
-
-SetFilesAction::~SetFilesAction()
-{
-	--live_actions;
-}
-
-bool SetFilesAction::before(const QString &file)
-{
-	// Only a file that is there: a new one stays when the step is undone (the nodes
-	// that use it go away with the undo of their own steps).
-	if (!QFile::exists(disk_path(file)))
-		return true;
 	Entry entry;
 	entry.file = file;
 	entry.guid = ::UnigineEditor::AssetManager::getAssetGUIDFromPath(file.toUtf8().constData());
@@ -308,52 +364,63 @@ bool SetFilesAction::before(const QString &file)
 	return true;
 }
 
-bool SetFilesAction::after(const QString &file)
+bool MeshFileHistory::after(const QString &file)
 {
-	for (Entry &entry : entries_)
-	{
-		if (entry.file == file && !read_file(file, entry.after))
-			return false;
-	}
-	return true;
+	return !entries_.isEmpty() && entries_.last().file == file && read_file(file, entries_.last().after);
 }
 
-void SetFilesAction::put(bool after) const
+bool MeshFileHistory::restore(bool after, bool failed_generation) const
 {
+	// Stage every file alongside its destination. No target is touched until
+	// all identities, bytes and write permissions have been checked.
+	std::vector<std::unique_ptr<QSaveFile>> staged;
+	QStringList paths;
 	for (const Entry &entry : entries_)
 	{
-		// Where the asset is now; an asset that is gone is not made again.
 		QString file = entry.file;
 		if (entry.guid.isValid())
 		{
 			const String path = ::UnigineEditor::AssetManager::getAssetPathFromGUID(entry.guid);
 			if (path.empty())
 			{
-				Log::warning("Artist Tools: %s is gone, it was not restored\n", entry.file.toUtf8().constData());
-				continue;
+				Log::error("Artist Tools: missing mesh %s, edit skipped.\n", entry.file.toUtf8().constData());
+				return false;
 			}
 			file = QString::fromUtf8(path.get());
 		}
-		QFile out(disk_path(file));
-		const QByteArray &bytes = after ? entry.after : entry.before;
-		if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate) || out.write(bytes) != bytes.size())
+		QByteArray current;
+		if (!failed_generation && (!read_file(file, current) || current != (after ? entry.before : entry.after)))
 		{
-			Log::error("Artist Tools: could not write %s\n", file.toUtf8().constData());
-			continue;
+			Log::error("Artist Tools: external change in %s, edit skipped.\n", file.toUtf8().constData());
+			return false;
 		}
-		out.close();
-		Render::reloadResource(file.toUtf8().constData());
+		const auto &bytes = after ? entry.after : entry.before;
+		auto out = std::make_unique<QSaveFile>(dataPath() + file);
+		if (!out->open(QIODevice::WriteOnly) || out->write(bytes) != bytes.size() || !out->flush())
+		{
+			Log::error("Artist Tools: cannot stage %s.\n",file.toUtf8().constData());
+			return false;
+		}
+		staged.emplace_back(std::move(out));
+		paths.append(file);
 	}
-}
 
-void SetFilesAction::undo()
-{
-	put(false);
-}
-
-void SetFilesAction::redo()
-{
-	put(true);
+	for (int i = 0; i < paths.size(); ++i)
+	{
+		if (staged[i]->commit()) continue;
+		Log::error("Artist Tools: cannot replace %s.\n",paths[i].toUtf8().constData());
+		if (!failed_generation)
+			for (int j = i-1; j >= 0; --j)
+			{
+				QSaveFile undo(dataPath()+paths[j]);
+				const auto &old = after ? entries_[j].before : entries_[j].after;
+				if (!undo.open(QIODevice::WriteOnly) || undo.write(old) != old.size() || !undo.commit())
+					Log::error("Artist Tools: rollback failed for %s.\n",paths[j].toUtf8().constData());
+			}
+		return false;
+	}
+	for (const auto &file : paths) Render::reloadResource(file.toUtf8().constData());
+	return true;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -456,23 +523,6 @@ void PieceState::put(const NodePtr &node) const
 	}
 }
 
-SetPiecesAction::SetPiecesAction()
-{
-	++live_actions;
-}
-
-SetPiecesAction::~SetPiecesAction()
-{
-	delete files_;
-	--live_actions;
-}
-
-void SetPiecesAction::setFiles(SetFilesAction *files)
-{
-	delete files_;
-	files_ = files;
-}
-
 void SetPiecesAction::add(const NodePtr &node, const PieceState &before)
 {
 	if (!node)
@@ -495,26 +545,49 @@ void SetPiecesAction::put(bool after) const
 
 void SetPiecesAction::undo()
 {
-	if (files_)
-		files_->undo();
 	put(false);
 }
 
 void SetPiecesAction::redo()
 {
-	if (files_)
-		files_->redo();
 	put(true);
 }
 
-SetNodeOrderAction::SetNodeOrderAction()
+////////////////////////////////////////////////////////////////////////////////
+// SetBodiesAction
+////////////////////////////////////////////////////////////////////////////////
+void SetBodiesAction::set(const ObjectPtr &object, const BodyPtr &body)
 {
-	++live_actions;
+	if (!object)
+		return;
+	Entry entry;
+	entry.node = object->getID();
+	entry.before = object->getBody();
+	entry.after = body;
+	entry.after_enabled = !entry.after || entry.after->isEnabledSelf();
+	entry.before_enabled = !entry.before || entry.before->isEnabledSelf();
+	entries_.append(entry);
 }
 
-SetNodeOrderAction::~SetNodeOrderAction()
+void SetBodiesAction::put(bool after)
 {
-	--live_actions;
+	for (const Entry &entry : entries_)
+	{
+		const ObjectPtr object = checked_ptr_cast<Object>(node_of(entry.node));
+		if (!object)
+			continue;
+		const BodyPtr &to = after ? entry.after : entry.before;
+		const BodyPtr &from = after ? entry.before : entry.after;
+		if (to)
+		{
+			if (to.isDeleted())
+				continue;
+			to->setEnabled(after ? entry.after_enabled : entry.before_enabled);
+		}
+		object->setBody(to, true);
+		if (from && !from.isDeleted())
+			from->setEnabled(false);
+	}
 }
 
 void SetNodeOrderAction::add(const NodePtr &node)
@@ -544,12 +617,6 @@ void SetNodeOrderAction::redo()
 		else if (const NodePtr parent = node->getParent())
 			parent->setChildIndex(node, entry.index);
 	}
-}
-
-void releaseUndoActions()
-{
-	if (live_actions > 0)
-		Undo::reset();
 }
 
 } // namespace ArtistTool

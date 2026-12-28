@@ -60,7 +60,7 @@ private:
 	QDoubleSpinBox *make_spin_box(double minimum, double maximum, double step, int decimals, const QString &tooltip);
 	// A label, a field and its reset button in a grid of two such fields in a row:
 	// 'side' 0 - the left half, 1 - the right one.
-	void add_field(QGridLayout *layout, int row, int side, const QString &label_text, QWidget *field,
+	void add_field(QGridLayout *layout, int row, int side, QWidget *label, QWidget *field,
 		const QString &tooltip, const std::function<void()> &reset, QVector<QWidget *> *group = nullptr);
 	// The two axes of the mesh can not be the same: the other one takes the axis the
 	// picked one has left.
@@ -113,13 +113,12 @@ private:
 	QToolButton *remove_curve_button_{nullptr};
 	QToolButton *remove_line_button_{nullptr};
 	// The parent of the new lines.
-	QLabel *parent_label_{nullptr};
-	QToolButton *parent_clear_button_{nullptr};
 
 	// The poles of a line drawn as a curve: the list of their assets, a role per row.
 	QWidget *poles_group_{nullptr};
 	QGridLayout *pole_list_{nullptr};
 	QVector<QComboBox *> pole_role_boxes_;
+	QVector<QDoubleSpinBox *> pole_offsets_;
 	QString pole_signature_;
 	QLabel *pole_empty_label_{nullptr};
 	QPushButton *pole_clear_button_{nullptr};
@@ -144,14 +143,19 @@ private:
 	QButtonGroup *shape_{nullptr};
 	QDoubleSpinBox *thickness_{nullptr};
 	QSpinBox *sides_{nullptr};
+	QCheckBox *ribbon_center_edge_{nullptr};
+	QDoubleSpinBox *ribbon_bend_{nullptr};
+	QWidget *ribbon_options_{nullptr};
+	QWidget *ribbon_bend_field_{nullptr};
 	QDoubleSpinBox *rotation_{nullptr};
 	QCheckBox *random_rotation_{nullptr};
 	QComboBox *twist_mode_{nullptr};
+	QComboBox *end_orientation_{nullptr};
+
 	QDoubleSpinBox *twist_{nullptr};
 	QDoubleSpinBox *uv_length_{nullptr};
 	QDoubleSpinBox *uv_width_{nullptr};
 	QDial *uv_rotation_{nullptr};
-	QLabel *uv_rotation_value_{nullptr};
 	AssetField *material_field_{nullptr};
 	AssetField *mesh_field_{nullptr};
 	QButtonGroup *mesh_forward_{nullptr};
@@ -159,6 +163,7 @@ private:
 	QDoubleSpinBox *mesh_scale_{nullptr};
 	QDoubleSpinBox *mesh_angle_{nullptr};
 	QDoubleSpinBox *twist_step_{nullptr};
+	QCheckBox *random_twist_{nullptr};
 	QDoubleSpinBox *end_offset_{nullptr};
 	// What only strips and tubes have, what only a tube has, what only a mesh has.
 	QVector<QWidget *> strip_widgets_;

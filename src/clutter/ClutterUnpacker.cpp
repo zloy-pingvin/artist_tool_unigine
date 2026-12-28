@@ -1,4 +1,5 @@
 #include "ClutterUnpacker.h"
+#include "ClusterInstances.h"
 #include "ViewportPicking.h"
 #include "Localization.h"
 #include "UndoActions.h"
@@ -18,7 +19,7 @@
 #include <UnigineString.h>
 #include <UnigineWorld.h>
 
-#include <QTimer>
+#include <UnigineXml.h>
 #include <QVector>
 
 #include <cmath>
@@ -36,6 +37,12 @@ namespace
 constexpr long long MAX_SPAWN_FRAMES = 3000;
 constexpr int FLUSH_FRAMES = 2;
 
+QByteArray clutter_state(const WorldClutterPtr &node)
+{
+	const auto xml = Xml::create("node");
+	return node->saveWorld(xml) ? QByteArray(xml->getSubTree().get()) : QByteArray();
+}
+
 QString node_name(const NodePtr &node)
 {
 	return QString::fromUtf8(node->getName());
@@ -52,50 +59,23 @@ String guid_path(const char *path)
 	return guid.isValid() ? FileSystem::guidToPath(guid) : String(path);
 }
 
-// The clutter renders every instance with its own per-surface settings, so carry
-// them over - otherwise the unpacked meshes come out with default materials.
-void copy_surfaces(const ObjectPtr &from, const ObjectPtr &to)
-{
-	const int num = Math::min(from->getNumSurfaces(), to->getNumSurfaces());
-	for (int s = 0; s < num; ++s)
-	{
-		to->setMaterial(from->getMaterial(s), s);
-		if (PropertyPtr property = from->getSurfaceProperty(s))
-			to->setSurfaceProperty(property, s);
-
-		to->setEnabled(from->isEnabled(s), s);
-		to->setViewportMask(from->getViewportMask(s), s);
-		to->setShadowMask(from->getShadowMask(s), s);
-		to->setCastShadow(from->getCastShadow(s), s);
-		to->setCastWorldShadow(from->getCastWorldShadow(s), s);
-		to->setShadowMode(from->getShadowMode(s), s);
-
-		to->setIntersection(from->getIntersection(s), s);
-		to->setIntersectionMask(from->getIntersectionMask(s), s);
-		to->setCollision(from->getCollision(s), s);
-		to->setCollisionMask(from->getCollisionMask(s), s);
-		to->setPhysicsIntersection(from->getPhysicsIntersection(s), s);
-		to->setPhysicsIntersectionMask(from->getPhysicsIntersectionMask(s), s);
-
-		to->setMinVisibleDistance(from->getMinVisibleDistance(s), s);
-		to->setMinFadeDistance(from->getMinFadeDistance(s), s);
-		to->setMaxVisibleDistance(from->getMaxVisibleDistance(s), s);
-		to->setMaxFadeDistance(from->getMaxFadeDistance(s), s);
-	}
-}
-
 } // namespace
 
 ClutterUnpacker::ClutterUnpacker(QObject *parent)
 	: QObject(parent)
 {
+	dispatch_.setSingleShot(true);
+	connect(&dispatch_, &QTimer::timeout, this, [this] {
+		if (bake_.phase == BakeState::PHASE_FINISH) finish_world_clutter_bake();
+		else if (bake_.phase == BakeState::PHASE_IDLE) process_next();
+	});
 }
 
 ClutterUnpacker::~ClutterUnpacker()
 {
 	// No signals from the destructor: only put the clutter being baked back.
 	if (bake_.phase != BakeState::PHASE_IDLE)
-		restore_bake_state(true);
+		restore_bake_state();
 }
 
 bool ClutterUnpacker::isSupported(const NodePtr &node)
@@ -173,10 +153,10 @@ void ClutterUnpacker::start(const Vector<NodePtr> &nodes, const UnpackOptions &o
 	succeeded_ = 0;
 	failed_ = 0;
 	instances_ = 0;
+	++batch_;
 	busy_ = true;
-
+	dispatch_.start(0);
 	emit started(queue_.size());
-	QTimer::singleShot(0, this, &ClutterUnpacker::process_next);
 }
 
 void ClutterUnpacker::cancel()
@@ -185,7 +165,7 @@ void ClutterUnpacker::cancel()
 		return;
 
 	if (bake_.phase != BakeState::PHASE_IDLE)
-		restore_bake_state(true);
+		restore_bake_state();
 
 	finish_all(true);
 }
@@ -219,15 +199,11 @@ void ClutterUnpacker::process_next()
 				node_done(false, 0);
 			break;
 		case Node::OBJECT_MESH_CLUTTER:
-		{
-			const int count = unpack_mesh_clutter(node);
-			node_done(count > 0, count);
-			break;
-		}
 		case Node::OBJECT_MESH_CLUSTER:
 		{
-			const int count = unpack_mesh_cluster(node);
-			node_done(count > 0, count);
+			const auto batch = batch_;
+			const int count = unpack_mesh_instances(node);
+			if (busy_ && batch == batch_) node_done(count > 0, count);
 			break;
 		}
 		default:
@@ -245,11 +221,12 @@ void ClutterUnpacker::node_done(bool ok, int instances)
 	} else
 		++failed_;
 
-	QTimer::singleShot(0, this, &ClutterUnpacker::process_next);
+	dispatch_.start(0);
 }
 
 void ClutterUnpacker::finish_all(bool canceled)
 {
+	dispatch_.stop();
 	busy_ = false;
 
 	// The results still in the scene (one may have been undone meanwhile).
@@ -283,79 +260,85 @@ bool ClutterUnpacker::confirm_count(const NodePtr &node, int instances)
 	if (options_.confirm_threshold <= 0 || instances <= options_.confirm_threshold || !confirm_)
 		return true;
 
-	if (confirm_(node_name(node), instances))
+	const QString name = node_name(node);
+	if (confirm_(name, instances))
 		return true;
 
 	emit message(MSG_WARNING, uiText("'%1' skipped (%2 instances).", "'%1' пропущен (экземпляров: %2).")
-		.arg(node_name(node)).arg(instances));
+		.arg(name).arg(instances));
 	return false;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 // ObjectMeshClutter / ObjectMeshCluster (synchronous).
 ////////////////////////////////////////////////////////////////////////////////
-int ClutterUnpacker::unpack_mesh_clutter(const NodePtr &node)
+int ClutterUnpacker::unpack_mesh_instances(const NodePtr &node)
 {
-	ObjectMeshClutterPtr clutter = checked_ptr_cast<ObjectMeshClutter>(node);
-	if (!clutter)
-		return 0;
-
-	clutter->createClutterTransforms();
-
+	const auto cluster = checked_ptr_cast<ObjectMeshCluster>(node);
+	const auto clutter = checked_ptr_cast<ObjectMeshClutter>(node);
 	Vector<Math::Mat4> transforms;
-	clutter->getClutterWorldTransforms(transforms);
-
-	return build_mesh_instances(node, clutter->getMeshPath(), transforms);
-}
-
-int ClutterUnpacker::unpack_mesh_cluster(const NodePtr &node)
-{
-	ObjectMeshClusterPtr cluster = checked_ptr_cast<ObjectMeshCluster>(node);
-	if (!cluster)
-		return 0;
-
-	const Math::Mat4 world = node->getWorldTransform();
-	const int num = cluster->getNumMeshes();
-
-	Vector<Math::Mat4> transforms;
-	transforms.reserve(num);
-	for (int i = 0; i < num; ++i)
-		transforms.append(world * Math::Mat4(cluster->getMeshTransform(i)));
-
-	return build_mesh_instances(node, cluster->getMeshPath(), transforms);
-}
-
-int ClutterUnpacker::build_mesh_instances(const NodePtr &node, const char *mesh_path,
-	const Vector<Math::Mat4> &transforms)
-{
-	if (transforms.empty())
+	if (clutter)
+	{
+		clutter->createClutterTransforms();
+		clutter->getClutterWorldTransforms(transforms);
+	}
+	const int count = cluster ? cluster->getNumMeshes() : transforms.size();
+	if (!count)
 	{
 		emit message(MSG_ERROR, uiText("'%1' has no instances to unpack.", "В '%1' нет экземпляров для распаковки.")
 			.arg(node_name(node)));
 		return 0;
 	}
-	if (!confirm_count(node, transforms.size()))
+	const auto batch = batch_;
+	if (!confirm_count(node, count) || !busy_ || batch != batch_ || !isNodeAlive(node) || (cluster && cluster->getNumMeshes() != count))
 		return 0;
 
 	// One configured template, cloned per instance.
-	ObjectMeshStaticPtr instance_template = ObjectMeshStatic::create(guid_path(mesh_path).get());
-	instance_template->setName(node->getName());
-	copy_surfaces(checked_ptr_cast<Object>(node), instance_template);
-
-	NodePtr root = make_root(node);
-	for (const Math::Mat4 &transform : transforms)
+	const auto mesh = guid_path(cluster ? cluster->getMeshPath() : clutter->getMeshPath());
+	const auto instance_template = ObjectMeshStatic::create(mesh.get());
+	if (!Clusters::copySurfaces(checked_ptr_cast<Object>(node), instance_template))
 	{
-		NodePtr instance = instance_template->clone();
+		if (instance_template) instance_template.deleteLater();
+		emit message(MSG_ERROR, uiText("Cannot transfer mesh surfaces. Source kept.", "Не удалось перенести поверхности меша. Исходная нода сохранена."));
+		return 0;
+	}
+	instance_template->setName(node->getName());
+
+	const auto world = node->getWorldTransform();
+	NodePtr root = make_root(node);
+	for (int i = 0; i < count; ++i)
+	{
+		const auto instance = checked_ptr_cast<Object>(instance_template->clone());
+		if (!instance)
+		{
+			instance_template.deleteLater();
+			root.deleteLater();
+			emit message(MSG_ERROR, uiText("Cannot clone mesh. Source kept.", "Не удалось создать копию меша. Исходная нода сохранена."));
+			return 0;
+		}
 		instance->setWorldParent(root);
-		instance->setWorldTransform(transform);
+		if (cluster)
+		{
+			const auto data = Clusters::readInstance(cluster, i);
+			if (!Clusters::applyOverrides(instance, data))
+			{
+				instance_template.deleteLater();
+				root.deleteLater();
+				emit message(MSG_ERROR, uiText("Cannot transfer instance settings. Source kept.", "Не удалось перенести параметры экземпляра. Исходная нода сохранена."));
+				return 0;
+			}
+			instance->setWorldTransform(world * Math::Mat4(data.transform));
+		}
+		else
+			instance->setWorldTransform(transforms[i]);
 	}
 	instance_template.deleteLater();
 
 	commit_result(node, root);
 
 	emit message(MSG_SUCCESS, uiText("'%1' -> '%2': %3 meshes.", "'%1' -> '%2': мешей: %3.")
-		.arg(node_name(node), node_name(root)).arg(transforms.size()));
-	return transforms.size();
+		.arg(node_name(node), node_name(root)).arg(count));
+	return count;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -411,12 +394,34 @@ bool ClutterUnpacker::begin_world_clutter_bake(const NodePtr &node)
 		return false;
 	}
 
+	// Saving a layer bypasses world-save callbacks. Run the bake on a temporary
+	// world-root copy, so neither the source nor its layer ever sees bake settings.
+	// Snapshot the source, not the temporary copy whose spawn settings change.
+	const auto original = clutter_state(clutter);
+	if (original.isEmpty())
+	{
+		emit message(MSG_ERROR, uiText("Cannot read the clutter settings.", "Не удалось прочитать настройки клаттера."));
+		return false;
+	}
+	const auto copy = checked_ptr_cast<WorldClutter>(clutter->clone());
+	if (!copy)
+	{
+		emit message(MSG_ERROR, uiText("Cannot clone the clutter for baking.", "Не удалось создать копию клаттера для распаковки."));
+		return false;
+	}
+	copy->setShowInEditorEnabledRecursive(false);
+	copy->setSaveToWorldEnabledRecursive(false);
+	copy->setWorldTransform(clutter->getWorldTransform());
+	for (int i = 0; i < copy->getNumChildren(); ++i)
+		copy->getChild(i)->setEnabled(false);
+
 	bake_ = BakeState{};
-	bake_.clutter = clutter;
+	bake_.source = clutter;
+	bake_.source_state = original;
+	bake_.source_transform = clutter->getWorldTransform();
+	bake_.clutter = copy;
 	bake_.spawn_frames = int(spawn_frames);
 	bake_.saved_force_streaming = Render::isForceStreaming();
-	bake_.saved_spawn_rate = clutter->getSpawnRate();
-	bake_.saved_visible_distance = clutter->getVisibleDistance();
 	bake_.phase = BakeState::PHASE_SPAWN;
 
 	const Math::Vec3 camera_position = attach_bake_camera(node);
@@ -431,16 +436,11 @@ bool ClutterUnpacker::begin_world_clutter_bake(const NodePtr &node)
 	const float reach = (float(cam_dist) + clutter->getSizeX() + clutter->getSizeY() + 1000.0f) / scale;
 
 	Render::setForceStreaming(true);
-	clutter->setSpawnRate(int(spawn_rate));
-	clutter->setVisibleDistance(reach); // calls invalidate() internally
-	bake_.bake_spawn_rate = int(spawn_rate);
-	bake_.bake_visible_distance = reach;
+	copy->setSpawnRate(int(spawn_rate));
+	copy->setVisibleDistance(reach);
 
 	Engine::get()->getEventEndWorldUpdate().connect(bake_connections_, this,
 		&ClutterUnpacker::bake_tick);
-	World::getEventPreWorldSave().connect(bake_connections_, this, &ClutterUnpacker::before_world_save);
-	World::getEventPostWorldSave().connect(bake_connections_, this, &ClutterUnpacker::after_world_save);
-
 	Log::message("ArtistTool: baking world clutter '%s' (references: %d)\n",
 		node->getName(), clutter->getNumReferences());
 	return true;
@@ -509,11 +509,9 @@ void ClutterUnpacker::bake_tick()
 	if (bake_.phase == BakeState::PHASE_IDLE || bake_.phase == BakeState::PHASE_FINISH)
 		return;
 
-	// Removed with its world, or in the editor: Delete and the undo of its creation keep the
-	// node for the undo, not deleted, and it must not come on again or be unpacked.
-	if (!isNodeAlive(bake_.clutter))
+	if (!isNodeAlive(bake_.source) || !isNodeAlive(bake_.clutter))
 	{
-		restore_bake_state(false);
+		restore_bake_state();
 		emit message(MSG_ERROR, uiText("The clutter was removed during the bake.", "Клаттер был удалён во время распаковки."));
 		node_done(false, 0);
 		return;
@@ -544,7 +542,6 @@ void ClutterUnpacker::bake_tick()
 				}
 
 				bake_.clutter->setEnabled(false);
-				bake_.disabled_by_bake = true;
 				bake_.phase = BakeState::PHASE_FLUSH;
 				bake_.frames = 0;
 			}
@@ -558,7 +555,7 @@ void ClutterUnpacker::bake_tick()
 				// engine update: it registers undo actions and may show a dialog.
 				bake_.phase = BakeState::PHASE_FINISH;
 				bake_connections_.disconnectAll();
-				QTimer::singleShot(0, this, &ClutterUnpacker::finish_world_clutter_bake);
+				dispatch_.start(0);
 			}
 			break;
 
@@ -572,16 +569,16 @@ void ClutterUnpacker::finish_world_clutter_bake()
 	if (!busy_ || bake_.phase != BakeState::PHASE_FINISH)
 		return;
 
-	if (!isNodeAlive(bake_.clutter))
+	if (!isNodeAlive(bake_.source) || !isNodeAlive(bake_.clutter))
 	{
-		restore_bake_state(false);
+		restore_bake_state();
 		emit message(MSG_ERROR, uiText("The clutter was removed during the bake.", "Клаттер был удалён во время распаковки."));
 		node_done(false, 0);
 		return;
 	}
 
-	WorldClutterPtr clutter = bake_.clutter;
-	const int clutter_id = clutter->getID();
+	WorldClutterPtr clutter = bake_.source;
+	const int clutter_id = bake_.clutter->getID();
 
 	// The clutter is disabled, so all its instances are in the recycle pool now.
 	// Capture pool nodes owned by THIS clutter (possessor filter = isolation +
@@ -608,7 +605,7 @@ void ClutterUnpacker::finish_world_clutter_bake()
 
 	if (captured.empty())
 	{
-		restore_bake_state(true);
+		restore_bake_state();
 		emit message(MSG_ERROR, uiText(
 			"'%1': the clutter generated no nodes. Check that it shows nodes in the "
 			"viewport (density, mask, assets).",
@@ -618,9 +615,16 @@ void ClutterUnpacker::finish_world_clutter_bake()
 		return;
 	}
 
-	if (!confirm_count(clutter, captured.size()))
+	const auto batch = batch_;
+	const bool confirmed = confirm_count(clutter, captured.size());
+	if (!busy_ || batch != batch_) return;
+	if (!confirmed || !isNodeAlive(clutter) || !clutter->isEnabled()
+		|| clutter->getWorldTransform() != bake_.source_transform || clutter_state(clutter) != bake_.source_state)
 	{
-		restore_bake_state(true);
+		restore_bake_state();
+		if (confirmed)
+			emit message(MSG_WARNING, uiText("The clutter changed during unpacking. Skipped.",
+				"Клаттер изменился во время распаковки. Пропущен."));
 		node_done(false, 0);
 		return;
 	}
@@ -673,7 +677,7 @@ void ClutterUnpacker::finish_world_clutter_bake()
 	}
 	if (ambiguous_a >= 0)
 	{
-		restore_bake_state(true);
+		restore_bake_state();
 		emit message(MSG_ERROR, uiText(
 			"'%1': node references %2 and %3 have root nodes of the same name ('%4'), their "
 			"instances can not be told apart. Nothing was unpacked: rename the root node of one "
@@ -688,7 +692,7 @@ void ClutterUnpacker::finish_world_clutter_bake()
 	}
 	if (unmatched)
 	{
-		restore_bake_state(true);
+		restore_bake_state();
 		emit message(MSG_ERROR, uiText(
 			"'%1': %2 instances could not be matched to an asset by the name of its root node. "
 			"Nothing was unpacked.",
@@ -733,9 +737,7 @@ void ClutterUnpacker::finish_world_clutter_bake()
 		ref->setName(c.name.get());
 	}
 
-	// Re-enable the source first, so that the undo action recorded by
-	// commit_result() restores it to the state it had before the bake.
-	restore_bake_state(true);
+	restore_bake_state();
 	commit_result(clutter, root);
 
 	emit message(MSG_SUCCESS, uiText("'%1' -> '%2': %3 node references.", "'%1' -> '%2': node reference: %3.")
@@ -744,40 +746,14 @@ void ClutterUnpacker::finish_world_clutter_bake()
 	node_done(true, captured.size());
 }
 
-void ClutterUnpacker::before_world_save(const char *)
+void ClutterUnpacker::restore_bake_state()
 {
-	if (!isNodeAlive(bake_.clutter))
+	if (bake_.phase == BakeState::PHASE_IDLE)
 		return;
-	bake_.clutter->setSpawnRate(bake_.saved_spawn_rate);
-	bake_.clutter->setVisibleDistance(bake_.saved_visible_distance);
-	if (bake_.disabled_by_bake)
-		bake_.clutter->setEnabled(true);
-}
-
-void ClutterUnpacker::after_world_save(const char *)
-{
-	if (!isNodeAlive(bake_.clutter))
-		return;
-	bake_.clutter->setSpawnRate(bake_.bake_spawn_rate);
-	bake_.clutter->setVisibleDistance(bake_.bake_visible_distance);
-	if (bake_.disabled_by_bake)
-		bake_.clutter->setEnabled(false);
-}
-
-void ClutterUnpacker::restore_bake_state(bool restore_enabled)
-{
 	bake_connections_.disconnectAll();
 	detach_bake_camera();
-
 	if (bake_.clutter && !bake_.clutter.isDeleted())
-	{
-		bake_.clutter->setSpawnRate(bake_.saved_spawn_rate);
-		bake_.clutter->setVisibleDistance(bake_.saved_visible_distance);
-		// A clutter removed in the editor stays off, its undo turns it on: the settings above it
-		// gets back all the same, for that undo.
-		if (restore_enabled && bake_.disabled_by_bake && isNodeAlive(bake_.clutter))
-			bake_.clutter->setEnabled(true);
-	}
+		bake_.clutter.deleteLater();
 	Render::setForceStreaming(bake_.saved_force_streaming);
 
 	bake_ = BakeState{};
@@ -821,6 +797,26 @@ void ClutterUnpacker::commit_result(const NodePtr &source, const NodePtr &root)
 	root->setShowInEditorEnabledRecursive(true);
 	root->setSaveToWorldEnabledRecursive(true);
 
+	auto mode = in_reference ? UnpackOptions::SOURCE_KEEP : options_.source_mode;
+	if (mode == UnpackOptions::SOURCE_DELETE)
+	{
+		const auto object = checked_ptr_cast<Object>(source);
+		if (source->getType() == Node::OBJECT_MESH_CLUSTER && !QByteArray(source->getData("artist_tool_cluster_cutout")).isEmpty())
+		{
+			mode = UnpackOptions::SOURCE_DISABLE;
+			emit message(MSG_WARNING, uiText(
+				"Cluster '%1' has road cutouts. Source disabled to keep its recovery archive.",
+				"В кластере '%1' есть вырезы дорог. Исходная нода отключена для сохранения связи с архивом.").arg(node_name(source)));
+		}
+		else if (source->getNumChildren() || source->getNumProperties() || (object && object->getBody()))
+		{
+			mode = UnpackOptions::SOURCE_DISABLE;
+			emit message(MSG_WARNING, uiText(
+				"Source '%1' disabled to preserve its children, properties or physics body.",
+				"Исходная нода '%1' отключена, чтобы сохранить дочерние ноды, свойства или физическое тело.").arg(node_name(source)));
+		}
+	}
+
 	// Nodes created via ::create() exist in the engine world, but are unknown to the
 	// editor until a CreateNodesAction is applied. One transaction = one Ctrl+Z.
 	using namespace ::UnigineEditor;
@@ -833,7 +829,7 @@ void ClutterUnpacker::commit_result(const NodePtr &source, const NodePtr &root)
 		order->add(root);
 		Undo::apply(order);
 	}
-	switch (in_reference ? UnpackOptions::SOURCE_KEEP : options_.source_mode)
+	switch (mode)
 	{
 		case UnpackOptions::SOURCE_DISABLE:
 			Undo::apply(new EnableNodeAction(source, false));

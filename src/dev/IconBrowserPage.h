@@ -22,9 +22,6 @@ class IconBrowserPage final : public QWidget
 public:
 	explicit IconBrowserPage(QWidget *parent = nullptr);
 
-	// Folder with the user's own icons, next to the plugin DLL.
-	static QString pluginIconsDir();
-
 protected:
 	// The icons are collected on the first show, not when the editor starts.
 	void showEvent(QShowEvent *event) override;

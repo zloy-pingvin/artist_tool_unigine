@@ -17,7 +17,6 @@ class QFormLayout;
 class QGroupBox;
 class QHBoxLayout;
 class QLabel;
-class QPlainTextEdit;
 class QPushButton;
 class QSlider;
 class QSpinBox;
@@ -52,6 +51,10 @@ protected:
 	void hideEvent(QHideEvent *event) override;
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+	bool keepSettings_{true};
+#endif
 	enum PageMode
 	{
 		PAGE_DROP = 0,
@@ -75,8 +78,6 @@ private:
 	QWidget *make_dial(QDial *&dial, const QString &caption, const QString &tooltip);
 	// The Min and Max dials of an axis side by side.
 	QWidget *make_angle_cell(QDial *&min_dial, QDial *&max_dial, const QString &tooltip);
-	// The choice of how much of what is hidden in a pile goes.
-	QHBoxLayout *make_hidden_row(QButtonGroup *&group, const QString &tooltip);
 	void set_up_number_field(QAbstractSpinBox *box);
 
 	void load_settings();
@@ -92,7 +93,7 @@ private:
 	void refresh_shape_options();
 	void refresh();
 	void press_main_button();
-	void append_log(int level, const QString &text);
+	void add_notice(int level, const QString &text);
 
 	Localization loc_;
 	PhysicsDrop *drop_{nullptr};
@@ -134,6 +135,7 @@ private:
 	QCheckBox *ignore_own_shapes_{nullptr};
 	SurfaceFilterButton *filter_{nullptr};
 	QDoubleSpinBox *friction_{nullptr};
+	QDoubleSpinBox *physics_speed_{nullptr};
 	QCheckBox *lock_rotation_{nullptr};
 	QLabel *max_time_label_{nullptr};
 	QDoubleSpinBox *max_time_{nullptr};
@@ -145,23 +147,24 @@ private:
 	QGroupBox *result_group_{nullptr};
 	QFormLayout *result_layout_{nullptr};
 	QHBoxLayout *result_row_{nullptr};
-	QHBoxLayout *hidden_row_{nullptr};
-	QHBoxLayout *drag_hidden_row_{nullptr};
+	QHBoxLayout *parent_row_{nullptr};
+	QLabel *parent_label_{nullptr};
+	QToolButton *parent_clear_{nullptr};
 	QButtonGroup *result_{nullptr};
-	QButtonGroup *hidden_{nullptr};
-	QButtonGroup *drag_hidden_{nullptr};
+	QCheckBox *hidden_{nullptr};
+	QCheckBox *drag_hidden_{nullptr};
+	QCheckBox *drop_hidden_{nullptr};
 
 	QPushButton *main_button_{nullptr};
 	QPushButton *cancel_button_{nullptr};
 	QPushButton *jitter_button_{nullptr};
 	QLabel *status_label_{nullptr};
-	// The last messages of importance: how it ended, what went wrong.
+	// The last messages of importance: how it ended, what went wrong. All of what the tool says is in the
+	// log of the editor.
 	QLabel *notice_label_{nullptr};
 	QStringList notices_;
 	QToolButton *hotkeys_header_{nullptr};
 	QLabel *hotkeys_{nullptr};
-	QToolButton *log_header_{nullptr};
-	QPlainTextEdit *log_{nullptr};
 };
 
 } // namespace ArtistTool

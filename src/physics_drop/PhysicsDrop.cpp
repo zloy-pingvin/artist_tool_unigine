@@ -1,4 +1,5 @@
 #include "PhysicsDrop.h"
+#include "ClusterInstances.h"
 #include "Localization.h"
 #include "PhysicsGlow.h"
 #include "PhysicsVisibility.h"
@@ -63,7 +64,8 @@ const float RESTITUTION = 0.0f;
 const float LINEAR_DAMPING = 0.05f;
 // Round things stop rolling sooner, also on their rim, like a coin.
 const float ANGULAR_DAMPING = 4.0f;
-// Objects that start inside each other must not fly away.
+// Objects that start inside each other must not fly away. Times the physics speed: under a stronger
+// gravity a body held at this speed sinks into the pile, 25 cm at x3 (bench, lab18).
 const float MAX_LINEAR_SPEED = 30.0f;
 
 // The physics for the time of the fall. By default the engine solves the contacts once per
@@ -363,6 +365,17 @@ int solid_type_of(const ObjectPtr &object)
 {
 	const int type = surfaceFilterType(object);
 	return type & (SurfaceFilter::WATER | SurfaceFilter::CLOUDS) ? 0 : type;
+}
+
+QByteArray collision_mesh_path(const ObjectPtr &object)
+{
+	if (const auto mesh = checked_ptr_cast<ObjectMeshStatic>(object)) return mesh->getMeshPath();
+	if (const auto mesh = checked_ptr_cast<ObjectMeshCluster>(object)) return mesh->getMeshPath();
+	if (const auto mesh = checked_ptr_cast<ObjectMeshClutter>(object)) return mesh->getMeshPath();
+	if (const auto mesh = checked_ptr_cast<ObjectMeshSkinned>(object)) return mesh->getMeshPath();
+	if (const auto mesh = checked_ptr_cast<ObjectMeshSkinnedLegacy>(object)) return mesh->getMeshPath();
+	if (const auto mesh = checked_ptr_cast<ObjectMeshSplineCluster>(object)) return mesh->getMeshPath();
+	return {};
 }
 
 // The engine collides with a mesh only while it is in memory, and loads it in the background
@@ -682,7 +695,7 @@ bool PhysicsDrop::start(const Vector<NodePtr> &nodes, const Options &options)
 		report(MSG_WARNING, uiText("Out of the dome: %1. They wait until the dome gets to them.",
 			"Вне купола: %1. Они ждут, пока купол до них дойдёт.").arg(outside));
 
-	prepare_surroundings();
+	take_moving_area(false);
 	rebuild_stepped();
 
 	notify();
@@ -735,11 +748,15 @@ void PhysicsDrop::begin_world()
 	Physics::setNumFrozenFrames(FROZEN_FRAMES);
 	Physics::setPenetrationTolerance(PENETRATION_TOLERANCE);
 	Physics::setPenetrationFactor(PENETRATION_FACTOR);
+	// The time of the physics k times faster: a fall takes 1 / sqrt(gravity).
+	saved_gravity_ = Physics::getGravity();
+	Physics::setGravity(saved_gravity_ * (options_.physics_speed * options_.physics_speed));
 	// What the engine has now, not what was asked of it.
-	log_only(uiText("Physics: %1 steps a second, %2 iterations, sinks up to %3 mm.",
-		"Физика: %1 шагов в секунду, итераций %2, допуск проникновения %3 мм.")
+	log_only(uiText("Physics: %1 steps a second, %2 iterations, sinks up to %3 mm, gravity %4 m/s2.",
+		"Физика: %1 шагов в секунду, итераций %2, допуск проникновения %3 мм, гравитация %4 м/с2.")
 		.arg(int(1.0f / Physics::getIFps() + 0.5f)).arg(Physics::getNumIterations())
-		.arg(Physics::getPenetrationTolerance() * 1000.0f, 0, 'f', 1));
+		.arg(Physics::getPenetrationTolerance() * 1000.0f, 0, 'f', 1)
+		.arg(length(Physics::getGravity()), 0, 'f', 1));
 
 	saved_show_shapes_ = Physics::getShowShapes();
 	saved_show_distance_ = Physics::getShowShapesDistance();
@@ -1256,10 +1273,11 @@ void PhysicsDrop::steer_gizmo_items()
 		if (item.gone || !item.gizmo_held)
 			continue;
 
-		vec3 velocity = vec3(item.gizmo_target.getColumn3(3) - item.stand_in->getWorldPosition()) * HELD_GAIN;
+		const float k = options_.physics_speed;
+		vec3 velocity = vec3(item.gizmo_target.getColumn3(3) - item.stand_in->getWorldPosition()) * (HELD_GAIN * k);
 		const float speed = length(velocity);
-		if (speed > HELD_MAX_SPEED)
-			velocity *= HELD_MAX_SPEED / speed;
+		if (speed > HELD_MAX_SPEED * k)
+			velocity *= HELD_MAX_SPEED * k / speed;
 		item.body->setFrozen(false);
 		item.body->setLinearVelocity(velocity);
 
@@ -1273,10 +1291,10 @@ void PhysicsDrop::steer_gizmo_items()
 		const float sine = length(axis);
 		vec3 angular(0.0f, 0.0f, 0.0f);
 		if (sine > 1e-5f)
-			angular = axis * (2.0f * std::atan2(sine, turn.w) / sine * HELD_GAIN);
+			angular = axis * (2.0f * std::atan2(sine, turn.w) / sine * HELD_GAIN * k);
 		const float turn_speed = length(angular);
-		if (turn_speed > GIZMO_MAX_TURN)
-			angular *= GIZMO_MAX_TURN / turn_speed;
+		if (turn_speed > GIZMO_MAX_TURN * k)
+			angular *= GIZMO_MAX_TURN * k / turn_speed;
 		item.body->setAngularVelocity(angular);
 	}
 	wake();
@@ -1361,11 +1379,12 @@ void PhysicsDrop::update_hold()
 		held_ = -1;
 		return;
 	}
+	const float k = options_.physics_speed;
 	vec3 velocity = vec3(held_target_ - item.body->getWorldCenterOfMass()) - held_offset_;
-	velocity *= HELD_GAIN;
+	velocity *= HELD_GAIN * k;
 	const float speed = length(velocity);
-	if (speed > HELD_MAX_SPEED)
-		velocity *= HELD_MAX_SPEED / speed;
+	if (speed > HELD_MAX_SPEED * k)
+		velocity *= HELD_MAX_SPEED * k / speed;
 	item.body->setFrozen(false);
 	item.body->setLinearVelocity(velocity);
 	last_activity_ = elapsed_;
@@ -1373,6 +1392,10 @@ void PhysicsDrop::update_hold()
 
 void PhysicsDrop::applyForce(const Vec3 &center, float radius, float strength, bool pull, float ifps)
 {
+	// The friction that holds things grows with the gravity: at x2 the push of 12 the page starts
+	// with would not move a stone lying on the ground.
+	const float k = options_.physics_speed;
+	strength *= k * k;
 	bool any = false;
 	for (Item &item : items_)
 	{
@@ -1391,8 +1414,8 @@ void PhysicsDrop::applyForce(const Vec3 &center, float radius, float strength, b
 			direction.z = std::max(direction.z, 0.15f);
 		vec3 velocity = item.body->getLinearVelocity() + direction * (strength * (1.0f - t * t) * ifps);
 		const float speed = length(velocity);
-		if (speed > HELD_MAX_SPEED)
-			velocity *= HELD_MAX_SPEED / speed;
+		if (speed > HELD_MAX_SPEED * k)
+			velocity *= HELD_MAX_SPEED * k / speed;
 		item.body->setFrozen(false);
 		item.body->setLinearVelocity(velocity);
 		any = true;
@@ -1409,7 +1432,7 @@ void PhysicsDrop::carryZone(const Vec3 &center, float radius, const vec3 &veloci
 	// how far they go from the middle of the way of the zone to its edge: 2.71 2.63 1.94 0.43 0.03. A
 	// pile of 120 carried 3 units goes 2.58, 6 stay behind, it spreads from 0.7 to 1.1, none goes through
 	// the floor. With a smaller core it is softer still, but a pile falls behind the zone and is lost.
-	const float grip = 1.0f - std::exp(-ifps * CARRY_GRIP_SPEED);
+	const float grip = 1.0f - std::exp(-ifps * CARRY_GRIP_SPEED * options_.physics_speed);
 	bool any = false;
 	for (Item &item : items_)
 	{
@@ -1457,8 +1480,9 @@ void PhysicsDrop::jitter()
 			continue;
 		const auto random = []() { return float(QRandomGenerator::global()->bounded(2.0) - 1.0); };
 		item.body->setFrozen(false);
-		item.body->setLinearVelocity(item.body->getLinearVelocity() + vec3(random(), random(), std::abs(random())) * JITTER_SPEED);
-		item.body->setAngularVelocity(item.body->getAngularVelocity() + vec3(random(), random(), random()) * JITTER_SPEED * 4.0f);
+		const float speed = JITTER_SPEED * options_.physics_speed;
+		item.body->setLinearVelocity(item.body->getLinearVelocity() + vec3(random(), random(), std::abs(random())) * speed);
+		item.body->setAngularVelocity(item.body->getAngularVelocity() + vec3(random(), random(), random()) * speed * 4.0f);
 	}
 	wake();
 }
@@ -1874,7 +1898,7 @@ bool PhysicsDrop::build_item(const NodePtr &node, Item &item, ShapeResult &resul
 	body->setFreezable(true);
 	// Force fields and wind of the world do not touch it.
 	body->setPhysicalMask(0);
-	body->setMaxLinearVelocity(MAX_LINEAR_SPEED);
+	body->setMaxLinearVelocity(MAX_LINEAR_SPEED * options_.physics_speed);
 	body->setLinearDamping(LINEAR_DAMPING);
 	body->setAngularDamping(ANGULAR_DAMPING);
 	body->setFrozenLinearVelocity(FROZEN_LINEAR_VELOCITY);
@@ -2057,6 +2081,7 @@ void PhysicsDrop::remember_body(const ObjectPtr &object)
 	const BodyPtr body = object->getBody();
 	BodyFlags flags;
 	flags.object = object;
+	flags.body = body;
 	flags.enabled = body->isEnabledSelf();
 	flags.immovable = body->isImmovable();
 	bodies_.append(flags);
@@ -2067,11 +2092,13 @@ void PhysicsDrop::remember_surface(const ObjectPtr &object, int surface)
 	SurfaceFlags flags;
 	flags.object = object;
 	flags.surface = surface;
+	flags.mesh_path = collision_mesh_path(object);
 	if (surface < 0)
 	{
 		flags.collision = checked_ptr_cast<ObjectMeshClutter>(object)->getCollision();
 	} else
 	{
+		flags.surface_name = object->getSurfaceName(surface);
 		flags.collision = object->getCollision(surface);
 		flags.mask = object->getCollisionMask(surface);
 	}
@@ -2146,20 +2173,29 @@ void PhysicsDrop::prepare_object(const ObjectPtr &object)
 		checked_ptr_cast<ObjectMeshClutter>(object)->setCollision(true);
 	}
 
-	// Surfaces made for collision are what the author wanted to be solid: they are left as
-	// they are. An object with none of them is solid where it is seen.
+	// Authored collision surfaces must pass the same filter as temporary ones.
+	const auto accepts_surface = [&](int s) {
+		return !filter.only_intersection || (object->getIntersection(s) && object->getIntersectionMask(s) != 0);
+	};
 	bool has_collision = false;
 	for (int s = 0; s < num; ++s)
 	{
-		if (object->isEnabled(s) && object->getCollision(s) && object->getCollisionMask(s) != 0)
+		if (!object->isEnabled(s) || !object->getCollision(s) || object->getCollisionMask(s) == 0)
+			continue;
+		if (accepts_surface(s))
 			has_collision = true;
+		else
+		{
+			remember_surface(object, s);
+			object->setCollision(false, s);
+		}
 	}
 	if (has_collision)
 		return;
 
 	for (int s : near_surfaces(object))
 	{
-		if (filter.only_intersection && (!object->getIntersection(s) || object->getIntersectionMask(s) == 0))
+		if (!accepts_surface(s))
 			continue;
 		remember_surface(object, s);
 		object->setCollision(true, s);
@@ -2208,11 +2244,6 @@ void PhysicsDrop::take_item_area(const Item &item)
 	take_area(WorldBoundBox(position - around, position + around));
 }
 
-void PhysicsDrop::prepare_surroundings()
-{
-	take_moving_area(false);
-}
-
 void PhysicsDrop::take_moving_area(bool only_moving)
 {
 	for (const Item &item : items_)
@@ -2239,6 +2270,11 @@ void PhysicsDrop::apply_show_shapes(bool show)
 			releaseVisualizer();
 	}
 	Physics::setShowShapes(show ? Physics::SHOW_TYPE_WIREFRAME : saved_show_shapes_);
+}
+
+NodePtr PhysicsDrop::getPileParent() const
+{
+	return isNodeAlive(pile_parent_) ? pile_parent_ : NodePtr();
 }
 
 void PhysicsDrop::finish()
@@ -2507,12 +2543,21 @@ void PhysicsDrop::update()
 
 void PhysicsDrop::restore_world()
 {
+	int skipped = 0;
 	// From the last one back: what was written down twice gets what it had first.
 	for (int i = surfaces_.size() - 1; i >= 0; --i)
 	{
 		const SurfaceFlags &flags = surfaces_[i];
 		if (!flags.object || flags.object.isDeleted())
 			continue;
+		// A reimport or a replacement mesh can remove or reorder surfaces during a drop.
+		if (flags.mesh_path != collision_mesh_path(flags.object)
+		    || flags.surface >= flags.object->getNumSurfaces()
+		    || (flags.surface >= 0 && flags.surface_name != flags.object->getSurfaceName(flags.surface)))
+		{
+			++skipped;
+			continue;
+		}
 		if (flags.surface < 0)
 		{
 			checked_ptr_cast<ObjectMeshClutter>(flags.object)->setCollision(flags.collision);
@@ -2525,7 +2570,11 @@ void PhysicsDrop::restore_world()
 
 	for (const DetachedBody &detached : detached_bodies_)
 	{
-		if (detached.object && !detached.object.isDeleted())
+		if (!detached.object || detached.object.isDeleted())
+			continue;
+		if (detached.object->getBody() || detached.body.isDeleted())
+			++skipped;
+		else
 			detached.object->setBody(detached.body, false);
 	}
 	detached_bodies_.clear();
@@ -2537,12 +2586,18 @@ void PhysicsDrop::restore_world()
 		if (!flags.object || flags.object.isDeleted())
 			continue;
 		const BodyPtr body = flags.object->getBody();
-		if (!body)
+		if (!body || body != flags.body)
+		{
+			++skipped;
 			continue;
+		}
 		body->setImmovable(flags.immovable);
 		body->setEnabled(flags.enabled);
 	}
 	bodies_.clear();
+	if (skipped)
+		report(MSG_WARNING, uiText("Changed surfaces or bodies, collision settings skipped: %1.",
+			"Поверхности или тела изменились. Пропущено настроек коллизий: %1.").arg(skipped));
 
 	prepared_objects_.clear();
 	prepared_cells_.clear();
@@ -2591,6 +2646,7 @@ void PhysicsDrop::end(EndMode mode, const QString &summary, int level)
 	Physics::setNumFrozenFrames(saved_frozen_frames_);
 	Physics::setPenetrationTolerance(saved_penetration_tolerance_);
 	Physics::setPenetrationFactor(saved_penetration_factor_);
+	Physics::setGravity(saved_gravity_);
 	if (jumps_taken_back_ > 0)
 		log_only(uiText("Thrown by the physics and put back: %1.", "Выброшены физикой и возвращены: %1.").arg(jumps_taken_back_));
 
@@ -2663,7 +2719,22 @@ void PhysicsDrop::end(EndMode mode, const QString &summary, int level)
 			if (!items_[i].is_new && !barely_moved(items_[i].start_transform, results[i]))
 				::UnigineEditor::Undo::apply(new ::UnigineEditor::SetNodeTransformAction(items_[i].node, results[i]));
 		}
-		commit_new(results);
+		// Not into what goes away with this very step: the pile would go with it.
+		NodePtr parent = getPileParent();
+		for (NodePtr node = parent; node && parent; node = node->getParent())
+		{
+			for (const Vector<NodePtr> *removed : {&lost_nodes, &unseen_nodes})
+			{
+				for (const NodePtr &gone : *removed)
+				{
+					if (gone == node)
+						parent = NodePtr();
+				}
+			}
+		}
+		if (getPileParent() && !parent)
+			report(MSG_WARNING, uiText("The parent of the pile was removed: the pile is in the world root.", "Родитель кучи удалён: куча лежит в корне мира."));
+		commit_new(results, parent);
 		if (lost_nodes.size() > 0)
 			::UnigineEditor::Undo::apply(new ::UnigineEditor::RemoveNodesAction(lost_nodes));
 		if (unseen_nodes.size() > 0)
@@ -2712,8 +2783,6 @@ void PhysicsDrop::end(EndMode mode, const QString &summary, int level)
 
 void PhysicsDrop::remove_unseen(const QVector<Mat4> &results, Vector<NodePtr> &existing)
 {
-	if (!session_)
-		return;
 	// It is a lot of drawing: not for nothing.
 	bool any_can_go = false;
 	for (const Item &item : items_)
@@ -2779,7 +2848,7 @@ void PhysicsDrop::remove_unseen(const QVector<Mat4> &results, Vector<NodePtr> &e
 		report(MSG_SUCCESS, uiText("Hidden in the pile and removed: %1 of %2.", "Спрятанных в куче убрано: %1 из %2.").arg(removed).arg(could_go));
 }
 
-void PhysicsDrop::commit_new(const QVector<Mat4> &results)
+void PhysicsDrop::commit_new(const QVector<Mat4> &results, const NodePtr &parent)
 {
 	Vec3 low(FAR_AWAY, FAR_AWAY, FAR_AWAY);
 	Vec3 high(-FAR_AWAY, -FAR_AWAY, -FAR_AWAY);
@@ -2799,6 +2868,8 @@ void PhysicsDrop::commit_new(const QVector<Mat4> &results)
 	NodeDummyPtr group = NodeDummy::create();
 	group->setName("physics_pile");
 	group->setWorldPosition((low + high) * Scalar(0.5));
+	if (parent)
+		group->setWorldParent(parent);
 
 	QVector<bool> baked(items_.size(), false);
 	if (options_.as_clusters)
@@ -2832,10 +2903,12 @@ int PhysicsDrop::make_clusters(const QVector<Mat4> &results, const NodePtr &grou
 	struct Cluster
 	{
 		ObjectMeshStaticPtr source;
+		ObjectMeshClusterPtr result;
 		Vector<Mat4> transforms;
 		QVector<int> items;
 	};
-	QHash<QString, Cluster> clusters;
+	QHash<QString, QVector<int>> by_mesh;
+	QVector<Cluster> clusters;
 	for (int i = 0; i < items_.size(); ++i)
 	{
 		Item &item = items_[i];
@@ -2848,13 +2921,16 @@ int PhysicsDrop::make_clusters(const QVector<Mat4> &results, const NodePtr &grou
 		walk(item.node, [&simple, &parts](const NodePtr &part) {
 			// What is off would be lost with the node, and in a cluster it would show up: the object stays
 			// a node, with all it has.
-			if (!part->isEnabled())
+			if (!part->isEnabled() || part->getNumProperties() != 0)
 			{
 				simple = false;
 				return;
 			}
 			if (const ObjectMeshStaticPtr mesh = checked_ptr_cast<ObjectMeshStatic>(part))
-				parts.append(mesh);
+			{
+				if (Clusters::canClusterMesh(mesh)) parts.append(mesh);
+				else simple = false;
+			}
 			else if (part->getType() != Node::NODE_DUMMY && part->getType() != Node::NODE_REFERENCE)
 				simple = false;
 		});
@@ -2863,20 +2939,18 @@ int PhysicsDrop::make_clusters(const QVector<Mat4> &results, const NodePtr &grou
 
 		for (const ObjectMeshStaticPtr &part : parts)
 		{
-			// All a cluster takes from a surface below: those that differ in it can not share one.
-			QString key = QString::fromUtf8(part->getMeshPath());
-			for (int s = 0; s < part->getNumSurfaces(); ++s)
+			auto &variants = by_mesh[QString::fromUtf8(part->getMeshPath())];
+			const auto match = std::find_if(variants.cbegin(), variants.cend(), [&](int index) {
+				return Clusters::sameSurfaces(clusters[index].source, part);
+			});
+			const int index = match == variants.cend() ? int(clusters.size()) : *match;
+			if (index == clusters.size())
 			{
-				key += QString::fromUtf8("/%1 %2 %3 %4 %5 %6 %7").arg(QString::fromUtf8(part->getMaterialGUID(s).makeString().get()))
-					.arg(part->isEnabled(s) ? 1 : 0).arg(part->getViewportMask(s)).arg(part->getShadowMask(s))
-					.arg(part->getCastShadow(s) ? 1 : 0).arg(part->getCastWorldShadow(s) ? 1 : 0).arg(part->getShadowMode(s));
-				key += QString::fromUtf8(" %1 %2 %3 %4 %5 %6 %7 %8").arg(part->getIntersection(s) ? 1 : 0).arg(part->getIntersectionMask(s))
-					.arg(part->getCollision(s) ? 1 : 0).arg(part->getCollisionMask(s))
-					.arg(part->getMinVisibleDistance(s)).arg(part->getMaxVisibleDistance(s))
-					.arg(part->getMinFadeDistance(s)).arg(part->getMaxFadeDistance(s));
+				variants.append(index);
+				clusters.append(Cluster{});
+				clusters[index].source = part;
 			}
-			Cluster &cluster = clusters[key];
-			cluster.source = part;
+			Cluster &cluster = clusters[index];
 			cluster.transforms.append(part->getWorldTransform());
 			cluster.items.append(i);
 		}
@@ -2885,27 +2959,24 @@ int PhysicsDrop::make_clusters(const QVector<Mat4> &results, const NodePtr &grou
 
 	// All of them first: an object goes into none if one of its clusters can not be made, or it would
 	// be there twice, as a part of a cluster and as itself.
-	QHash<QString, ObjectMeshClusterPtr> made_clusters;
-	for (auto it = clusters.begin(); it != clusters.end(); ++it)
+	for (auto &cluster : clusters)
 	{
-		ObjectMeshClusterPtr result = ObjectMeshCluster::create(it.value().source->getMeshPath());
-		if (result)
+		auto result = ObjectMeshCluster::create(cluster.source->getMeshPath());
+		if (Clusters::copySurfaces(cluster.source, result))
 		{
-			made_clusters.insert(it.key(), result);
+			cluster.result = result;
 			continue;
 		}
-		for (int i : it.value().items)
+		if (result) result.deleteLater();
+		for (int i : cluster.items)
 			baked[i] = false;
 	}
 
 	int made = 0;
-	for (auto it = clusters.begin(); it != clusters.end(); ++it)
+	for (auto &cluster : clusters)
 	{
-		const auto made_cluster = made_clusters.constFind(it.key());
-		if (made_cluster == made_clusters.constEnd())
-			continue;
-		Cluster &cluster = it.value();
-		ObjectMeshClusterPtr result = made_cluster.value();
+		const auto result = cluster.result;
+		if (!result) continue;
 		Vector<Mat4> transforms;
 		for (int i = 0; i < cluster.items.size(); ++i)
 		{
@@ -2919,25 +2990,6 @@ int PhysicsDrop::make_clusters(const QVector<Mat4> &results, const NodePtr &grou
 		}
 		result->setName(cluster.source->getName());
 		result->setWorldTransform(group->getWorldTransform());
-		const int surfaces = std::min(cluster.source->getNumSurfaces(), result->getNumSurfaces());
-		for (int s = 0; s < surfaces; ++s)
-		{
-			result->setMaterial(cluster.source->getMaterial(s), s);
-			result->setEnabled(cluster.source->isEnabled(s), s);
-			result->setViewportMask(cluster.source->getViewportMask(s), s);
-			result->setShadowMask(cluster.source->getShadowMask(s), s);
-			result->setCastShadow(cluster.source->getCastShadow(s), s);
-			result->setCastWorldShadow(cluster.source->getCastWorldShadow(s), s);
-			result->setShadowMode(cluster.source->getShadowMode(s), s);
-			result->setIntersection(cluster.source->getIntersection(s), s);
-			result->setIntersectionMask(cluster.source->getIntersectionMask(s), s);
-			result->setCollision(cluster.source->getCollision(s), s);
-			result->setCollisionMask(cluster.source->getCollisionMask(s), s);
-			result->setMinVisibleDistance(cluster.source->getMinVisibleDistance(s), s);
-			result->setMaxVisibleDistance(cluster.source->getMaxVisibleDistance(s), s);
-			result->setMinFadeDistance(cluster.source->getMinFadeDistance(s), s);
-			result->setMaxFadeDistance(cluster.source->getMaxFadeDistance(s), s);
-		}
 		result->createMeshes(transforms);
 		result->setWorldParent(group);
 		++made;

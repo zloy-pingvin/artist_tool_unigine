@@ -1,8 +1,15 @@
 #include "BakerWindow.h"
+#ifdef ARTIST_TOOL_DEV_PAGES
+#include "Regression.h"
+#endif
 #include "BakeCore.h"
 #include "BakeGpu.h"
 #include "Localization.h"
+#include "ShapeDiagram.h"
 #include "UiHelpers.h"
+#include "UndoActions.h"
+#include "ViewportPicking.h"
+#include <UnigineFileSystem.h>
 
 #include <editor/UnigineActions.h>
 #include <editor/UnigineAssetManager.h>
@@ -29,18 +36,16 @@
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QHash>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
-#include <QFile>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QGroupBox>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -50,7 +55,6 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
-#include <QScrollArea>
 #include <QSettings>
 #include <QTabWidget>
 #include <QTimer>
@@ -70,7 +74,6 @@
 #include <functional>
 #include <set>
 #include <cstring>
-#include <thread>
 #include <vector>
 
 using namespace Unigine;
@@ -122,47 +125,6 @@ static double availableVideoMemory()
 	if (budget > 0.0 && budget - usage < avail)
 		avail = budget - usage;
 	return avail > 0.0 ? avail : 0.0;
-}
-
-// The editor has no API to query its UI language: read its own config
-// (%LOCALAPPDATA%/unigine/Editor/editor1.1.cfg, JSON): "editor/language" is
-// written when the language differs from the default English;
-// "editor/keep_original_ui" = "1" keeps labels English and translates only
-// tooltips. Fallback: detect Cyrillic in the main menu "File" action.
-static void detectEditorLanguage(bool &ruLabels, bool &ruTooltips)
-{
-	ruLabels = false;
-	ruTooltips = false;
-
-	const QString cfgPath = qEnvironmentVariable("LOCALAPPDATA") + "/unigine/Editor/editor1.1.cfg";
-	QFile file(cfgPath);
-	if (file.open(QIODevice::ReadOnly))
-	{
-		const QJsonObject editor = QJsonDocument::fromJson(file.readAll()).object()
-			.value("editor").toObject();
-		const bool ru = editor.value("language").toString().startsWith("ru", Qt::CaseInsensitive);
-		const bool tooltipsOnly = editor.value("keep_original_ui").toString() == QLatin1String("1");
-		ruTooltips = ru;
-		ruLabels = ru && !tooltipsOnly;
-		return;
-	}
-
-	for (QWidget *top : QApplication::topLevelWidgets())
-	{
-		for (QAction *act : top->findChildren<QAction *>())
-		{
-			if (act->objectName() != QLatin1String("menuFile"))
-				continue;
-			for (QChar c : act->text())
-				if (c.unicode() >= 0x0400 && c.unicode() <= 0x04FF)
-				{
-					ruLabels = true;
-					ruTooltips = true;
-					return;
-				}
-			return;
-		}
-	}
 }
 
 // The language of the other tabs of Artist Tool: captions by uiText(), tooltips wrapped
@@ -225,7 +187,8 @@ QWidget *makeChoiceRow(QComboBox *combo, const std::vector<const char *> &icons)
 		button->setCheckable(true);
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-		button->setStyleSheet(ArtistTool::choiceButtonStyle());
+		button->setMinimumHeight(28);
+		button->setProperty("artistChoice", true);
 		button->setToolTip(combo->toolTip());
 		group->addButton(button, i);
 		layout->addWidget(button);
@@ -242,6 +205,14 @@ QWidget *makeChoiceRow(QComboBox *combo, const std::vector<const char *> &icons)
 	new ChoiceEnabled(row, combo);
 	row->setEnabled(combo->isEnabled());
 	return outer;
+}
+
+QPushButton *makeClearButton()
+{
+	auto *button = new QPushButton(QString::fromUtf8("✕"));
+	button->setFixedSize(28, 28);
+	button->setToolTip(ArtistTool::Localization().tip("Clear the slot.", "Очистить слот."));
+	return button;
 }
 
 } // namespace
@@ -262,19 +233,8 @@ BakerWindow::BakerWindow(QWidget *parent)
 	setWindowTitle("Texture Baker");
 	setObjectName("TextureBakerWindow");
 
-	detectEditorLanguage(ruUi_, ruTips_);
-
-	// One page in groups, as the other tabs of Artist Tool: it scrolls when the window is
-	// short.
-	auto pageLayout = new QVBoxLayout(this);
-	pageLayout->setContentsMargins(0, 0, 0, 0);
-	auto scroll = new QScrollArea();
-	scroll->setFrameShape(QFrame::NoFrame);
-	scroll->setWidgetResizable(true);
-	pageLayout->addWidget(scroll);
-	auto content = new QWidget();
-	scroll->setWidget(content);
-	auto mainLayout = new QVBoxLayout(content);
+	auto *mainLayout = ArtistTool::makeScrollablePage(this);
+	mainLayout->setSpacing(6);
 
 	auto description = new QLabel(tr2(
 		"Запекает вид high-poly модели в текстуры low-poly: альбедо, шейдинг, нормаль, свечение. "
@@ -291,6 +251,7 @@ BakerWindow::BakerWindow(QWidget *parent)
 	singlePanel_ = new QWidget();
 	auto singleGrid = new QGridLayout(singlePanel_);
 	singleGrid->setContentsMargins(0, 0, 0, 0);
+	singleGrid->setVerticalSpacing(4);
 	singleGrid->setColumnStretch(1, 1);
 
 	const QString notSet = tr2("<не выбрано>", "<not set>");
@@ -301,35 +262,12 @@ BakerWindow::BakerWindow(QWidget *parent)
 		"Take the model from the current scene selection.\n"
 		"Nested meshes of the selected node count as its parts.");
 
-	const QString clearTip = tip2("Очистить слот.", "Clear the slot.");
-	auto makeClearButton = [&clearTip]() {
-		auto btn = new QPushButton(QString::fromUtf8("✕"));
-		btn->setFixedWidth(24);
-		btn->setToolTip(clearTip);
-		return btn;
-	};
 	// as Add Selected Assets of the other tabs
 	auto stylePick = [](QPushButton *btn) {
+		btn->setMinimumHeight(28);
 		btn->setIcon(QIcon(QString::fromUtf8(":/images/mods/icon_object_mode.png")));
 		btn->setIconSize(QSize(16, 16));
 	};
-	const QString hideText = tr2("Скрыть", "Hide");
-	const QString hideTip = tip2(
-		"Скрыть/показать меши слота во вьюпорте (удобно при рисовании маски).\n"
-		"У high-poly вместе с мешами скрываются и его декали. Декали внутри\n"
-		"Node Reference поодиночке не скрываются, поэтому такая ссылка гасится\n"
-		"целиком (вместе со своими мешами).\n"
-		"На запекание не влияет: скрытые модели запекаются как обычно.",
-		"Hide/show the slot meshes in the viewport (handy while painting the mask).\n"
-		"Does not affect baking: hidden models bake as usual.");
-	auto makeHideButton = [&hideText, &hideTip]() {
-		auto btn = new QPushButton(hideText);
-		btn->setIcon(QIcon(QString::fromUtf8(":/images/icons_eye_off.png")));
-		btn->setCheckable(true);
-		btn->setToolTip(hideTip);
-		return btn;
-	};
-
 	// row 0: single-mode high-poly (the Select button ADDS the selection)
 	highLabel_ = new QLabel(notSet);
 	highPickButton_ = new QPushButton(pickText);
@@ -337,8 +275,6 @@ BakerWindow::BakerWindow(QWidget *parent)
 	stylePick(highPickButton_);
 	connect(highPickButton_, &QPushButton::clicked, this, &BakerWindow::pickHighFromSelection);
 	highHideButton_ = makeHideButton();
-	connect(highHideButton_, &QPushButton::toggled, this,
-		[this](bool on) { setSlotHidden(true, on); });
 	auto highClear = makeClearButton();
 	connect(highClear, &QPushButton::clicked, this, [this]() { clearSlot(true); });
 	auto highRow = new QHBoxLayout();
@@ -358,8 +294,6 @@ BakerWindow::BakerWindow(QWidget *parent)
 	stylePick(lowPickButton_);
 	connect(lowPickButton_, &QPushButton::clicked, this, &BakerWindow::pickLowFromSelection);
 	lowHideButton_ = makeHideButton();
-	connect(lowHideButton_, &QPushButton::toggled, this,
-		[this](bool on) { setSlotHidden(false, on); });
 	auto lowClear = makeClearButton();
 	connect(lowClear, &QPushButton::clicked, this, [this]() { clearSlot(false); });
 	auto lowRow = new QHBoxLayout();
@@ -529,22 +463,13 @@ BakerWindow::BakerWindow(QWidget *parent)
 		if (section == 2)
 		{
 			decalIds_.erase(std::remove(decalIds_.begin(), decalIds_.end(), id), decalIds_.end());
+			decalNodes_.erase(std::remove_if(decalNodes_.begin(), decalNodes_.end(),
+				[id](const NodePtr &node) { return !node || node->getID() == id; }), decalNodes_.end());
 			refreshMeshTree();
 			return;
 		}
 		const bool high = section == 0;
 		std::vector<int> &ids = high ? highIds_ : lowIds_;
-		// a mesh leaving a hidden slot must become visible again
-		if ((high ? highHideButton_ : lowHideButton_)->isChecked())
-		{
-			std::vector<int> &switchedOff = high ? highSwitchedOff_ : lowSwitchedOff_;
-			if (std::find(switchedOff.begin(), switchedOff.end(), id) != switchedOff.end())
-			{
-				if (NodePtr node = World::getNodeByID(id))
-					node->setEnabled(true);
-				switchedOff.erase(std::remove(switchedOff.begin(), switchedOff.end(), id), switchedOff.end());
-			}
-		}
 		ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
 		if (high)
 			updateSuggestedName();
@@ -620,9 +545,6 @@ BakerWindow::BakerWindow(QWidget *parent)
 		showCageButton_ = new QPushButton(tr2("Показать кейдж", "Show Cage"));
 		showCageButton_->setCheckable(true);
 		showCageButton_->setMinimumHeight(28);
-		// On: blue, as the choice buttons; off: as the other buttons of the row.
-		showCageButton_->setStyleSheet(QString::fromUtf8(
-			"QPushButton:checked { color: white; background-color: #2f6fd6; border-color: #2f6fd6; }"));
 		showCageButton_->setToolTip(tip2(
 			"Показывает кейдж во вьюпорте полупрозрачным: low-poly, отодвинутый наружу на дистанцию "
 			"\"Вперёд\" (свою у детали или общую) по тем же нормалям, что и при запекании. "
@@ -670,17 +592,18 @@ BakerWindow::BakerWindow(QWidget *parent)
 		auto globalCage = new QGridLayout();
 		globalCage->setColumnStretch(1, 1);
 		globalCage->setColumnStretch(3, 1);
-		const auto addCageField = [globalCage](int column, const QString &title, QDoubleSpinBox *spin) {
+		const auto addCageField = [globalCage](int column, const QString &title, QDoubleSpinBox *spin,
+			ArtistTool::ShapeDiagram diagram) {
 			ArtistTool::enableSpinBoxDrag(spin);
-			auto label = new QLabel(title);
+			auto *label = ArtistTool::shape_label(title, diagram);
 			label->setToolTip(spin->toolTip());
 			if (column > 0)
 				label->setContentsMargins(8, 0, 0, 0);
 			globalCage->addWidget(label, 0, column);
 			globalCage->addWidget(spin, 0, column + 1);
 		};
-		addCageField(0, tr2("Вперёд", "Front"), frontalSpin_);
-		addCageField(2, tr2("Назад", "Back"), rearSpin_);
+		addCageField(0, tr2("Вперёд", "Front"), frontalSpin_, ArtistTool::ShapeDiagram::CageFront);
+		addCageField(2, tr2("Назад", "Back"), rearSpin_, ArtistTool::ShapeDiagram::CageBack);
 		globalCage->addWidget(ArtistTool::makeResetButton(
 			tip2("Вперёд и Назад - по умолчанию (0.2 м)", "Front and Back to the default (0.2 m)"), this,
 			[this]() {
@@ -710,6 +633,7 @@ BakerWindow::BakerWindow(QWidget *parent)
 	// --- Bake ---
 	auto settingsPanel = new QGroupBox(tr2("Запекание", "Bake"));
 	auto settingsLayout = new QFormLayout(settingsPanel);
+	settingsLayout->setVerticalSpacing(6);
 
 	resolutionCombo_ = new QComboBox();
 	resolutionCombo_->addItem("512", 512);
@@ -755,7 +679,7 @@ BakerWindow::BakerWindow(QWidget *parent)
 		"to the Surface Custom Texture slot."));
 	skewMaskButton_->setIcon(QIcon(QString::fromUtf8(":/images/icon_brush.png")));
 	skewMaskButton_->setMinimumHeight(28);
-	skewMaskButton_->setStyleSheet(ArtistTool::handWorkButtonStyle());
+	skewMaskButton_->setProperty("artistAction", "manual");
 	settingsLayout->addRow(QString(), skewMaskButton_);
 	connect(skewMaskButton_, &QPushButton::clicked, this, &BakerWindow::onCreateSkewMask);
 
@@ -984,7 +908,7 @@ BakerWindow::BakerWindow(QWidget *parent)
 	bakeButton_->setMinimumHeight(30);
 	bakeButton_->setIcon(QIcon(QString::fromUtf8(":/images/icon_ambient_occlusion.png")));
 	bakeButton_->setIconSize(QSize(16, 16));
-	bakeButton_->setStyleSheet(ArtistTool::goButtonStyle());
+	bakeButton_->setProperty("artistAction", "primary");
 	connect(bakeButton_, &QPushButton::clicked, this, &BakerWindow::startBake);
 	cancelButton_ = new QPushButton(tr2("Отмена", "Cancel"));
 	cancelButton_->setMinimumHeight(30);
@@ -1008,7 +932,7 @@ BakerWindow::BakerWindow(QWidget *parent)
 	// rendered" detail, and it changes with the model and the free memory
 	captureInfoLabel_ = new QLabel();
 	captureInfoLabel_->setWordWrap(true);
-	captureInfoLabel_->setStyleSheet("color: #9a9a9a;");
+	captureInfoLabel_->setStyleSheet("color: #aeb8c2;");
 	captureInfoLabel_->setToolTip(tip2(
 		"Размер GPU-захвата на поверхность и расход ОЗУ.\n"
 		"Меняется на вкладке Debug: Baker > Размер захвата.\n",
@@ -1039,19 +963,38 @@ BakerWindow::BakerWindow(QWidget *parent)
 	refreshMeshTree();
 	setUiLocked(false);
 
-	// A bake or a probe lets the events of the editor through (its progress): the world
-	// may be closed meanwhile. It is cancelled then, before it touches the nodes again.
 	World::getEventPreWorldClear().connect(worldConns_, [this](const char *) {
-		if (baking_ || uiLocked_ || finishing_)
+		preview_.restore();
+		worldChanged_ = true;
+		cancelRequested_ = true;
+		engineConns_.disconnectAll();
+		remove_cage_preview();
+		highIds_.clear();
+		lowIds_.clear();
+		decalIds_.clear();
+		decalNodes_.clear();
+		partCage_.clear();
+		bakeGroupIds_.clear();
+		highHideButton_->setChecked(false);
+		lowHideButton_->setChecked(false);
+		for (auto &row : groupRows_)
 		{
-			worldChanged_ = true;
-			cancelRequested_ = true;
+			row.highId = row.lowId = 0;
+			row.hideHighButton->setChecked(false);
+			row.hideLowButton->setChecked(false);
+			row.highLabel->setText(tr2("<не выбрано>", "<not set>"));
+			row.lowLabel->setText(row.highLabel->text());
 		}
+		updateSuggestedName();
+		updateSlotLabels();
+		refreshMeshTree();
+		setUiLocked(uiLocked_);
 	});
-	// Hide is for the viewport only: what it turned off goes into the file of the world as
-	// it was, or it would stay off there with nothing left to bring it back.
-	World::getEventPreWorldSave().connect(worldConns_, [this](const char *) { put_hidden_nodes(true); });
-	World::getEventPostWorldSave().connect(worldConns_, [this](const char *) { put_hidden_nodes(false); });
+	// Hide never changes the node's enabled state. The original masks are in
+	// place during editing and layer saves, even when the world isn't saved.
+	Engine::get()->getEventEndUpdate().connect(worldConns_, this, &BakerWindow::hideForFrame);
+	Engine::get()->getEventBeginWorldSwap().connect(worldConns_, [this] { preview_.restore(); });
+	World::getEventPreWorldSave().connect(worldConns_, [this](const char *) { preview_.restore(); });
 }
 
 BakerWindow::~BakerWindow()
@@ -1061,8 +1004,7 @@ BakerWindow::~BakerWindow()
 	// before this page. Saved here only if stop() was not called and the panel is there.
 	if (!shuttingDown_ && debugPanel_)
 		saveSettings();
-	if (!shuttingDown_)
-		put_hidden_nodes(true);
+	preview_.restore();
 	keep_engine_running(false);
 	shuttingDown_ = true;
 	remove_cage_preview();
@@ -1208,7 +1150,10 @@ void BakerWindow::addSlotNodes(bool high, const std::vector<int> &rootIds)
 				{
 					int id = n->getID();
 					if (std::find(decalIds_.begin(), decalIds_.end(), id) == decalIds_.end())
+					{
 						decalIds_.push_back(id);
+						decalNodes_.push_back(n);
+					}
 				}
 				for (int i = 0; i < n->getNumChildren(); i++)
 					walk(n->getChild(i));
@@ -1219,9 +1164,6 @@ void BakerWindow::addSlotNodes(bool high, const std::vector<int> &rootIds)
 			};
 			walk(World::getNodeByID(rootId));
 		}
-	// newly added meshes follow the slot's current visibility toggle
-	if ((high ? highHideButton_ : lowHideButton_)->isChecked())
-		setSlotHidden(high, true);
 	statusLabel_->setText("");
 	if (high)
 		updateSuggestedName();
@@ -1230,164 +1172,48 @@ void BakerWindow::addSlotNodes(bool high, const std::vector<int> &rootIds)
 	setUiLocked(baking_);
 }
 
-void BakerWindow::forEachHighHierarchyNode(const std::function<void(const NodePtr &)> &fn) const
+QPushButton *BakerWindow::makeHideButton()
 {
-	if (!fn)
-		return;
-	std::set<int> visited;
+	auto *button = new QPushButton(tr2("Скрыть", "Hide"));
+	button->setMinimumHeight(28);
+	button->setIcon(QIcon(QString::fromUtf8(":/images/icons_eye_off.png")));
+	button->setCheckable(true);
+	button->setToolTip(tip2("Скрыть меши и декали только во вьюпорте. На запекание не влияет.",
+		"Hide meshes and decals in the viewport only. Does not affect baking."));
+	connect(button, &QPushButton::toggled, this, [this, button](bool on) {
+		button->setText(on ? tr2("Показать", "Show") : tr2("Скрыть", "Hide"));
+	});
+	return button;
+}
+
+void BakerWindow::hideForFrame()
+{
+	preview_.restore();
+	if (shuttingDown_ || uiLocked_) return;
+	if (highHideButton_->isChecked())
+	{
+		for (int id : highIds_) preview_.hide(World::getNodeByID(id));
+		for (const auto &node : decalNodes_) preview_.hide(node);
+	}
+	if (lowHideButton_->isChecked())
+		for (int id : lowIds_) preview_.hide(World::getNodeByID(id));
+
 	std::vector<NodePtr> stack;
-	for (int id : highIds_)
-		if (NodePtr n = World::getNodeByID(id))
-		{
-			NodePtr top = n;
-			while (top && top->getParent())
-				top = top->getParent();
-			if (top)
-				stack.push_back(top);
-		}
-	while (!stack.empty())
-	{
-		NodePtr n = stack.back();
-		stack.pop_back();
-		if (!n || !visited.insert(n->getID()).second)
-			continue;
-		for (int i = 0; i < n->getNumChildren(); i++)
-			stack.push_back(n->getChild(i));
-		if (n->getType() == Node::NODE_REFERENCE)
-			if (Ptr<NodeReference> nr = checked_ptr_cast<NodeReference>(n))
-				stack.push_back(nr->getReference());
-		fn(n);
-	}
-}
-
-void BakerWindow::forEachHighDecal(
-	const std::function<void(const NodePtr &, const NodePtr &)> &fn) const
-{
-	if (decalIds_.empty() || !fn)
-		return;
-	const std::set<int> wanted(decalIds_.begin(), decalIds_.end());
-	std::set<int> visited;
-	// each entry carries the Node Reference it was reached through (null = none)
-	struct Entry
-	{
-		NodePtr node;
-		NodePtr enclosingRef;
-	};
-	std::vector<Entry> stack;
-	// start from the top ancestors, exactly like the gather and the bake do
-	for (int id : highIds_)
-		if (NodePtr n = World::getNodeByID(id))
-		{
-			NodePtr top = n;
-			while (top && top->getParent())
-				top = top->getParent();
-			if (top)
-				stack.push_back({top, NodePtr()});
-		}
-	while (!stack.empty())
-	{
-		const Entry e = stack.back();
-		stack.pop_back();
-		const NodePtr &n = e.node;
-		if (!n || !visited.insert(n->getID()).second)
-			continue;
-		for (int i = 0; i < n->getNumChildren(); i++)
-			stack.push_back({n->getChild(i), e.enclosingRef});
-		// the whole point: descend into node reference contents, remembering
-		// which reference we entered
-		if (n->getType() == Node::NODE_REFERENCE)
-			if (Ptr<NodeReference> nr = checked_ptr_cast<NodeReference>(n))
-				stack.push_back({nr->getReference(), n});
-		if (n->isDecal() && wanted.count(n->getID()))
-			fn(n, e.enclosingRef);
-	}
-}
-
-// Viewport-only visibility of the slot meshes; baking ignores it
-// (collectMeshes includes disabled nodes on purpose).
-void BakerWindow::setSlotHidden(bool high, bool hidden)
-{
-	// Only the nodes this switch turned off are turned on again, and only those: a node
-	// that was off before (a prefab or a decal off on purpose) stays off.
-	std::vector<int> &switchedOff = high ? highSwitchedOff_ : lowSwitchedOff_;
-	if (!hidden)
-	{
-		for (int id : switchedOff)
-			if (NodePtr node = World::getNodeByID(id))
-				node->setEnabled(true);
-		switchedOff.clear();
-		QPushButton *btn = high ? highHideButton_ : lowHideButton_;
-		btn->setText(tr2("Скрыть", "Hide"));
-		return;
-	}
-	const auto switchOff = [&switchedOff](const NodePtr &node) {
-		if (node && node->isEnabled())
-		{
-			node->setEnabled(false);
-			switchedOff.push_back(node->getID());
-		}
-	};
-	for (int id : (high ? highIds_ : lowIds_))
-		switchOff(World::getNodeByID(id));
-	// decals are gathered FROM the high-poly hierarchy, so they belong to that
-	// slot: hiding the meshes while their stickers stay floating in the viewport
-	// is not what "hide the high-poly" means
-	if (high)
-	{
-		// A decal INSIDE a Node Reference keeps rendering even after its own
-		// enabled flag is cleared (verified: the flag takes, the decal stays
-		// visible) — the engine draws the reference's content as a unit. So the
-		// reference itself has to be toggled, which also hides the rest of that
-		// prefab: correct for a "hide the high-poly" switch, since the prefab is
-		// part of the same high-poly assembly.
-		const std::set<int> listedDecals(decalIds_.begin(), decalIds_.end());
-		std::vector<NodePtr> refs;
-		QStringList unlisted;
-		forEachHighHierarchyNode([&](const NodePtr &n) {
-			if (n->isDecal())
-			{
-				switchOff(n);
-				// a decal in the hierarchy that never made it into the list would
-				// also never be baked — worth naming rather than silently missing
-				if (!listedDecals.count(n->getID()))
-					unlisted << QString::fromUtf8(n->getName());
-			}
-			// EVERY reference in the hierarchy, not just ones holding decals:
-			// prefabs carry meshes too (indicators, screens), and their content
-			// is equally unreachable node-by-node
-			if (n->getType() == Node::NODE_REFERENCE)
-				refs.push_back(n);
-		});
-		for (const NodePtr &r : refs)
-			switchOff(r);
-		Unigine::Log::message("Baker: hide high-poly: %d node reference(s) toggled as a whole "
-							  "(their content cannot be hidden node by node)\n",
-			int(refs.size()));
-		if (!unlisted.isEmpty())
-			Unigine::Log::warning("Baker: decals in the high-poly hierarchy that are NOT in the "
-								  "participants list (they would not be baked either): %s\n",
-				unlisted.join(", ").toUtf8().constData());
-	}
-	QPushButton *btn = high ? highHideButton_ : lowHideButton_;
-	btn->setText(tr2("Показать", "Show"));
-}
-
-void BakerWindow::put_hidden_nodes(bool enabled)
-{
-	const auto put = [enabled](int id) {
-		if (NodePtr node = World::getNodeByID(id))
-			node->setEnabled(enabled);
-	};
-	for (int id : highSwitchedOff_)
-		put(id);
-	for (int id : lowSwitchedOff_)
-		put(id);
 	for (const GroupRow &g : groupRows_)
 	{
-		if (g.hideHighButton && g.hideHighButton->isChecked())
-			put(g.highId);
-		if (g.hideLowButton && g.hideLowButton->isChecked())
-			put(g.lowId);
+		if (g.highId && g.hideHighButton->isChecked()) stack.push_back(World::getNodeByID(g.highId));
+		if (g.lowId && g.hideLowButton->isChecked()) stack.push_back(World::getNodeByID(g.lowId));
+	}
+	std::set<int> visited;
+	while (!stack.empty())
+	{
+		const NodePtr node = stack.back();
+		stack.pop_back();
+		if (!node || !visited.insert(node->getID()).second) continue;
+		preview_.hide(node);
+		for (int i = 0; i < node->getNumChildren(); ++i) stack.push_back(node->getChild(i));
+		if (const auto reference = checked_ptr_cast<NodeReference>(node))
+			stack.push_back(reference->getReference());
 	}
 }
 
@@ -1400,7 +1226,8 @@ void BakerWindow::clearSlot(bool high)
 	(high ? highIds_ : lowIds_).clear();
 	if (high)
 	{
-		decalIds_.clear(); // decals were gathered from the high-poly
+		decalIds_.clear();
+		decalNodes_.clear();
 		updateSuggestedName();
 	}
 	else
@@ -1503,7 +1330,7 @@ void BakerWindow::fillCageCells(QTreeWidgetItem *item, int nodeId)
 			: float(isFront ? frontalSpin_->value() : rearSpin_->value());
 		item->setText(c, QString::number(value, 'f', 3));
 		// dim = follows the global setting, bright = set by hand for this part
-		item->setForeground(c, explicitAxis ? QColor(0xe0, 0xe0, 0xe0) : QColor(0x82, 0x82, 0x82));
+		item->setForeground(c, explicitAxis ? QColor(0xf1, 0xf3, 0xf5) : QColor(0xaa, 0xb3, 0xbd));
 		item->setTextAlignment(c, Qt::AlignRight | Qt::AlignVCenter);
 		item->setToolTip(c,
 			explicitAxis
@@ -1568,7 +1395,7 @@ void BakerWindow::refreshMeshTree()
 			{
 				item->setText(3, "✕");
 				item->setTextAlignment(3, Qt::AlignCenter);
-				item->setForeground(3, QColor(0xa0, 0xa0, 0xa0));
+				item->setForeground(3, QColor(0xb9, 0xc3, 0xce));
 				item->setToolTip(3, tip2("Убрать из списка.", "Remove from the list."));
 			}
 			if (cage)
@@ -1582,7 +1409,7 @@ void BakerWindow::refreshMeshTree()
 			auto item = new QTreeWidgetItem(top, {tr2("<не выбрано>", "<not set>")});
 			for (int c = 0; c < 4; c++)
 				item->setBackground(c, rowBg);
-			item->setForeground(0, QColor(0x80, 0x80, 0x80));
+			item->setForeground(0, QColor(0xaa, 0xb3, 0xbd));
 		}
 		top->setExpanded(!collapsedSections_.count(key));
 	};
@@ -1749,36 +1576,16 @@ void BakerWindow::addGroupRow()
 	GroupRow gr;
 	gr.box = new QGroupBox();
 	auto form = new QFormLayout(gr.box);
+	form->setVerticalSpacing(4);
 
 	const QString notSet = tr2("<не выбрано>", "<not set>");
 	const QString pickText = tr2("Добавить выделенное", "Add Selected");
-	const QString clearTip = tip2("Очистить слот.", "Clear the slot.");
-	auto makeClearButton = [&clearTip]() {
-		auto btn = new QPushButton("✕");
-		btn->setFixedWidth(24);
-		btn->setToolTip(clearTip);
-		return btn;
-	};
-
-	// viewport-only toggle: the group's slot is a root node, so disabling that
-	// node hides its whole subtree — node references included
-	const QString hideTipGroup = tip2(
-		"Скрыть/показать ноду слота во вьюпорте вместе со всем её содержимым.\n"
-		"На запекание не влияет.",
-		"Hide/show the slot node in the viewport with its whole subtree.\n"
-		"Does not affect baking.");
-	auto makeHideBtn = [&hideTipGroup, this]() {
-		auto btn = new QPushButton(tr2("Скрыть", "Hide"));
-		btn->setIcon(QIcon(QString::fromUtf8(":/images/icons_eye_off.png")));
-		btn->setCheckable(true);
-		btn->setToolTip(hideTipGroup);
-		return btn;
-	};
 
 	gr.highLabel = new QLabel(notSet);
 	auto highBtn = new QPushButton(pickText);
+	highBtn->setMinimumHeight(28);
 	highBtn->setIcon(QIcon(QString::fromUtf8(":/images/mods/icon_object_mode.png")));
-	gr.hideHighButton = makeHideBtn();
+	gr.hideHighButton = makeHideButton();
 	auto highClear = makeClearButton();
 	auto highRow = new QHBoxLayout();
 	highRow->addWidget(gr.highLabel, 1);
@@ -1789,8 +1596,9 @@ void BakerWindow::addGroupRow()
 
 	gr.lowLabel = new QLabel(notSet);
 	auto lowBtn = new QPushButton(pickText);
+	lowBtn->setMinimumHeight(28);
 	lowBtn->setIcon(QIcon(QString::fromUtf8(":/images/mods/icon_object_mode.png")));
-	gr.hideLowButton = makeHideBtn();
+	gr.hideLowButton = makeHideButton();
 	auto lowClear = makeClearButton();
 	auto lowRow = new QHBoxLayout();
 	lowRow->addWidget(gr.lowLabel, 1);
@@ -1804,17 +1612,6 @@ void BakerWindow::addGroupRow()
 	form->addRow(QString(), removeBtn);
 
 	QGroupBox *boxPtr = gr.box;
-	for (int slot = 0; slot < 2; slot++)
-	{
-		QPushButton *btn = slot == 0 ? gr.hideHighButton : gr.hideLowButton;
-		connect(btn, &QPushButton::toggled, this, [this, boxPtr, slot, btn](bool on) {
-			for (const GroupRow &g : groupRows_)
-				if (g.box == boxPtr)
-					if (NodePtr node = World::getNodeByID(slot == 0 ? g.highId : g.lowId))
-						node->setEnabled(!on);
-			btn->setText(on ? tr2("Показать", "Show") : tr2("Скрыть", "Hide"));
-		});
-	}
 	connect(highBtn, &QPushButton::clicked, this, [this, boxPtr]() {
 		for (GroupRow &g : groupRows_)
 			if (g.box == boxPtr)
@@ -1950,6 +1747,51 @@ static QString bakeGroupKey(const char *name)
 		QString::fromUtf8("(_(low|high|lp|hp|lowpoly|highpoly)|_lod[_\\-]?\\d*)+$"));
 	n.remove(re);
 	return n;
+}
+
+QStringList BakerWindow::groupByName(const BakeCore::BakeGroup &parts, std::vector<BakeCore::BakeGroup> &bakeGroups)
+{
+	// Preserve the low-poly order independently of the lookup table.
+	bakeGroups.clear();
+	QHash<QString, size_t> by_name;
+	std::vector<QString> keys;
+	for (const auto &low : parts.lows)
+	{
+		const QString key = bakeGroupKey(low->getName());
+		const size_t index = by_name.value(key, bakeGroups.size());
+		if (index == bakeGroups.size())
+		{
+			by_name.insert(key, index);
+			keys.push_back(key);
+			bakeGroups.emplace_back();
+		}
+		bakeGroups[index].lows.push_back(low);
+	}
+	QStringList unmatchedHighs;
+	for (const auto &high : parts.highs)
+	{
+		const auto it = by_name.constFind(bakeGroupKey(high->getName()));
+		if (it == by_name.constEnd()) unmatchedHighs << QString::fromUtf8(high->getName());
+		else bakeGroups[it.value()].highs.push_back(high);
+	}
+	QStringList unmatchedLows;
+	for (size_t i = 0; i < bakeGroups.size(); i++)
+		if (bakeGroups[i].highs.empty())
+			for (const auto &low : bakeGroups[i].lows)
+				unmatchedLows << QString::fromUtf8(low->getName());
+	if (!unmatchedLows.isEmpty())
+	{
+		bakeGroups.clear();
+		return unmatchedLows;
+	}
+	if (!unmatchedHighs.isEmpty())
+		Unigine::Log::warning("Baker: high parts with no low match by name (skipped): %s\n",
+			unmatchedHighs.join(", ").toUtf8().constData());
+	for (size_t i = 0; i < bakeGroups.size(); i++)
+		Unigine::Log::message("Baker: name group \"%s\": %d high, %d low\n",
+			keys[i].toUtf8().constData(),
+			int(bakeGroups[i].highs.size()), int(bakeGroups[i].lows.size()));
+	return {};
 }
 
 void BakerWindow::pickLowFromSelection()
@@ -2225,8 +2067,7 @@ void BakerWindow::stop()
 	if (!shuttingDown_)
 	{
 		saveSettings();
-		// What Hide turned off is on again: after the plugin nothing remembers it.
-		put_hidden_nodes(true);
+		preview_.restore();
 	}
 	remove_cage_preview();
 	shuttingDown_ = true;
@@ -2234,13 +2075,11 @@ void BakerWindow::stop()
 		cancelBake();
 	keep_engine_running(false);
 	worldConns_.disconnectAll();
-	// The plugin goes away: the readbacks still on their way are taken in now (their
-	// callbacks are code of the plugin), for up to two seconds.
-	for (int attempt = 0; attempt < 200 && BakeGpu::transfersInFlight() > 0; ++attempt)
-	{
-		BakeGpu::flushTransfers();
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
-	}
+	engineConns_.disconnectAll();
+	captureTimer_->stop();
+	drainTimer_->stop();
+	if (finishing_) BakeGpu::retainModuleForShutdown("interrupted Baker operation");
+	BakeGpu::drainOnShutdown();
 }
 
 void BakerWindow::cancelBake()
@@ -2249,12 +2088,142 @@ void BakerWindow::cancelBake()
 	statusLabel_->setText(tr2("Отмена...", "Cancelling..."));
 }
 
+// A forced unload can destroy this window during progress or import.
+// Keep computation state on the stack and test the weak owner after dispatch.
+struct BakerWindow::Operation
+{
+	QPointer<BakerWindow> window;
+	explicit Operation(BakerWindow *w) : window(w)
+	{
+		w->finishing_ = true;
+		w->update_busy();
+	}
+	~Operation()
+	{
+		if (!valid()) return;
+		window->finishing_ = false;
+		window->setUiLocked(false);
+	}
+	bool valid() const { return window && !window->shuttingDown_; }
+	bool running(const std::vector<BakeCore::BakeGroup> &groups) const
+	{
+		if (!valid() || window->cancelRequested_ || window->worldChanged_) return false;
+		for (const auto &group : groups)
+			for (const auto *nodes : {&group.highs, &group.lows})
+				for (const auto &node : *nodes)
+					if (!ArtistTool::isNodeAlive(node))
+					{
+						window->cancelRequested_ = true;
+						return false;
+					}
+		return true;
+	}
+	bool progress(const std::vector<BakeCore::BakeGroup> &groups, int percent, const char *text) const
+	{
+		if (!valid()) return false;
+		window->progressBar_->setValue(percent);
+		window->statusLabel_->setText(QString::fromUtf8(text));
+		QCoreApplication::processEvents();
+		return running(groups);
+	}
+};
+
+namespace
+{
+class SkewMaskAction final : public ArtistTool::TrackedEditorAction
+{
+	struct Change
+	{
+		int id, surface;
+		bool enabled;
+		ObjectMeshStatic::SURFACE_CUSTOM_TEXTURE_MODE mode;
+		String path;
+	};
+	std::vector<Change> changes_;
+	String mask_;
+
+	void put(bool restore)
+	{
+		for (const auto &c : changes_)
+		{
+			const auto part = checked_ptr_cast<ObjectMeshStatic>(World::getNodeByID(c.id));
+			if (!ArtistTool::isNodeAlive(part) || c.surface >= part->getNumSurfaces()) continue;
+			// The path and mode setters ignore disabled slots.
+			part->setSurfaceCustomTextureEnabled(true, c.surface);
+			part->setSurfaceCustomTextureMode(restore ? c.mode : ObjectMeshStatic::SURFACE_CUSTOM_TEXTURE_MODE_UNIQUE, c.surface);
+			part->setSurfaceCustomTexturePath(restore ? c.path.get() : mask_.get(), c.surface);
+			if (restore && !c.enabled) part->setSurfaceCustomTextureEnabled(false, c.surface);
+		}
+	}
+
+public:
+	bool conflict = false;
+	explicit SkewMaskAction(const String &mask) : mask_(mask) {}
+	void add(const ObjectMeshStaticPtr &part)
+	{
+		for (int i = 0; i < part->getNumSurfaces(); ++i)
+		{
+			const String path = part->getSurfaceCustomTexturePath(i);
+			const auto mode = part->getSurfaceCustomTextureMode(i);
+			const bool enabled = part->isSurfaceCustomTextureEnabled(i);
+			const bool same = path == mask_ || (!path.empty() && FileSystem::getGUID(path.get()).isValid()
+				&& FileSystem::getGUID(path.get()) == FileSystem::getGUID(mask_.get()));
+			if (same && enabled && mode == ObjectMeshStatic::SURFACE_CUSTOM_TEXTURE_MODE_UNIQUE) continue;
+			conflict |= (!path.empty() && !same) || mode != ObjectMeshStatic::SURFACE_CUSTOM_TEXTURE_MODE_UNIQUE;
+			changes_.push_back({part->getID(), i, enabled, mode, path});
+		}
+	}
+	bool empty() const { return changes_.empty(); }
+	bool current() const
+	{
+		for (const auto &c : changes_)
+		{
+			const auto part = checked_ptr_cast<ObjectMeshStatic>(World::getNodeByID(c.id));
+			if (!ArtistTool::isNodeAlive(part) || c.surface >= part->getNumSurfaces()
+				|| c.enabled != part->isSurfaceCustomTextureEnabled(c.surface)
+				|| c.mode != part->getSurfaceCustomTextureMode(c.surface)
+				|| c.path != part->getSurfaceCustomTexturePath(c.surface)) return false;
+		}
+		return true;
+	}
+	void apply() override { put(false); }
+	void undo() override { put(true); }
+	void redo() override { put(false); }
+};
+}
+
+#ifdef ARTIST_TOOL_DEV_PAGES
+void ArtistTool::Regression::verifySkew(const NodePtr &node,const char *original,const char *mask)
+{
+	const auto low=checked_ptr_cast<ObjectMeshStatic>(node);
+	AT_REQUIRE(low && low->getNumSurfaces()>0);
+	const auto before=FileSystem::getGUID(original),after=FileSystem::getGUID(mask);
+	AT_REQUIRE(before.isValid() && after.isValid() && !(before==after));
+	low->setSurfaceCustomTextureEnabled(true,0);
+	low->setSurfaceCustomTextureMode(ObjectMeshStatic::SURFACE_CUSTOM_TEXTURE_MODE_UNIQUE,0);
+	low->setSurfaceCustomTexturePath(original,0);
+	const auto assigned=[&]{return FileSystem::getGUID(low->getSurfaceCustomTexturePath(0));};
+	const auto path=FileSystem::guidToPath(after);
+	{
+		SkewMaskAction declined(path);declined.add(low);
+		AT_REQUIRE(declined.conflict && declined.current() && assigned()==before);
+	}
+	auto accepted=std::make_unique<SkewMaskAction>(path);accepted->add(low);
+	AT_REQUIRE(accepted->conflict && accepted->current());
+	UnigineEditor::Undo::apply(accepted.release());
+	AT_REQUIRE(assigned()==after);
+	UnigineEditor::Undo::undo();AT_REQUIRE(assigned()==before);
+	UnigineEditor::Undo::redo();AT_REQUIRE(assigned()==after);
+	SkewMaskAction repeated(path);repeated.add(low);AT_REQUIRE(repeated.empty());
+}
+#endif
+
 void BakerWindow::onCreateSkewMask()
 {
-	if (baking_)
-		return;
-
+	if (uiLocked_ || finishing_ || shuttingDown_) return;
 	const int lowId = firstLowId();
+	const NodePtr root = World::getNodeByID(lowId);
+	Operation operation(this);
 	Ptr<ObjectMeshStatic> low;
 	{
 		std::vector<Ptr<ObjectMeshStatic>> meshes = BakeCore::collectMeshes(World::getNodeByID(lowId));
@@ -2296,12 +2265,12 @@ void BakerWindow::onCreateSkewMask()
 		const bool imported = needsImport
 			? UnigineEditor::AssetManager::importAssetSync(virtualPath.get(), importParams)
 			: UnigineEditor::AssetManager::reimportAssetSync(virtualPath.get(), importParams);
+		if (!operation.valid()) return;
 		Unigine::Log::message("Baker: skew mask %s \"%s\": %s\n",
 			needsImport ? "import" : "reimport (was compressed)",
 			virtualPath.get(), imported ? "ok" : "FAILED");
-		if (needsImport && !imported)
+		if (!imported)
 		{
-			// without a first import the engine cannot resolve the path at all
 			statusLabel_->setText(tr2("Не удалось импортировать маску: %1",
 				"Failed to import the mask: %1")
 				.arg(QString::fromUtf8(virtualPath.get())));
@@ -2314,19 +2283,48 @@ void BakerWindow::onCreateSkewMask()
 			virtualPath.get());
 	}
 
-	// one mask in the shared UV layout, assigned to every low-poly part
+	if (!ArtistTool::isNodeAlive(root) || root != World::getNodeByID(firstLowId())) return;
+	const auto guid = FileSystem::getGUID(virtualPath.get());
+	if (!guid.isValid())
+	{
+		statusLabel_->setText(tr2("Не найден GUID маски.", "Mask GUID not found."));
+		return;
+	}
+	auto action = std::make_unique<SkewMaskAction>(String("guid://") + guid.makeString().get());
+	std::set<int> seen;
+	const auto add = [&](const ObjectMeshStaticPtr &part) {
+		if (ArtistTool::isNodeAlive(part) && seen.insert(part->getID()).second) action->add(part);
+	};
 	if (manualGroups())
 	{
 		for (const GroupRow &g : groupRows_)
-			for (const Ptr<ObjectMeshStatic> &part : BakeCore::collectMeshes(World::getNodeByID(g.lowId)))
-				BakeCore::assignSkewMask(part, virtualPath.get());
+			for (const auto &part : BakeCore::collectMeshes(World::getNodeByID(g.lowId))) add(part);
 	}
 	else
-		for (int id : lowIds_)
-			if (Ptr<ObjectMeshStatic> part = checked_ptr_cast<ObjectMeshStatic>(World::getNodeByID(id)))
-				BakeCore::assignSkewMask(part, virtualPath.get());
-	// The slot is kept in the nodes: the world has changed and is to be saved.
-	emit ::UnigineEditor::Undo::instance()->worldModified();
+		for (int id : lowIds_) add(checked_ptr_cast<ObjectMeshStatic>(World::getNodeByID(id)));
+
+	const bool conflict = action->conflict;
+	auto apply = [this, root, virtualPath, action = std::move(action)]() mutable {
+		if (shuttingDown_ || uiLocked_ || !ArtistTool::isNodeAlive(root)
+			|| root != World::getNodeByID(firstLowId()) || !action->current()) return;
+		if (!action->empty()) UnigineEditor::Undo::apply(action.release());
+		beginSkewPaint(root, virtualPath);
+	};
+	if (!conflict) { apply(); return; }
+	auto *question = new QMessageBox(QMessageBox::Question, "Texture Baker",
+		tr2("Заменить назначенные Surface Custom Texture у low-poly на skew-маску?",
+			"Replace existing low-poly Surface Custom Texture assignments with the skew mask?"),
+		QMessageBox::Yes | QMessageBox::No, this);
+	question->setDefaultButton(QMessageBox::No);
+	question->setAttribute(Qt::WA_DeleteOnClose);
+	connect(question, &QMessageBox::finished, this, [apply = std::move(apply)](int answer) mutable {
+		if (answer == QMessageBox::Yes) apply();
+	});
+	question->open();
+}
+
+void BakerWindow::beginSkewPaint(const NodePtr &root, const String &virtualPath)
+{
 
 	// hide the high-poly so it does not block painting on the low-poly
 	// (viewport-only: baking ignores the hidden state)
@@ -2338,15 +2336,16 @@ void BakerWindow::onCreateSkewMask()
 				g.hideHighButton->setChecked(true);
 	}
 	else if (!highIds_.empty() && !highHideButton_->isChecked())
-		highHideButton_->setChecked(true); // triggers setSlotHidden(true, true)
+		highHideButton_->setChecked(true);
 
 	// select the low-poly so the Texture Editor picks it up; refresh so the
 	// Parameters window shows the newly assigned custom texture
-	auto selectLow = [lowId]() {
+	auto selectLow = [root]() {
+		if (!ArtistTool::isNodeAlive(root)) return;
 		Unigine::Vector<NodePtr> nodes;
-		nodes.append(World::getNodeByID(lowId));
-		if (UnigineEditor::SelectorNodes *sel = UnigineEditor::SelectorNodes::createObjectsSelector(nodes))
-			UnigineEditor::SelectionAction::applySelection(sel);
+		nodes.append(root);
+		if (auto *sel = UnigineEditor::SelectorNodes::createObjectsSelector(nodes))
+			UnigineEditor::Selection::setSelector(sel);
 		UnigineEditor::SelectionAction::refreshSelection();
 	};
 	selectLow();
@@ -2389,7 +2388,8 @@ void BakerWindow::onCreateSkewMask()
 	// manual "switch away and back" workaround, automated).
 	if (paintActivated)
 	{
-		QTimer::singleShot(150, this, []() {
+		QTimer::singleShot(150, this, [root]() {
+			if (!ArtistTool::isNodeAlive(root)) return;
 			UnigineEditor::Selection::clear();
 			UnigineEditor::SelectionAction::refreshSelection();
 		});
@@ -2613,8 +2613,8 @@ void BakerWindow::resetAllPartCage()
 
 void BakerWindow::onAutoCage()
 {
-	if (baking_)
-		return;
+	if (baking_ || uiLocked_ || finishing_ || shuttingDown_) return;
+	Operation operation(this);
 	std::vector<BakeCore::BakeGroup> groups = buildProbeGroups();
 	if (groups.empty())
 	{
@@ -2627,23 +2627,9 @@ void BakerWindow::onAutoCage()
 	worldChanged_ = false;
 	setUiLocked(true);
 	statusLabel_->setText(tr2("Промер кейджа...", "Probing the cage..."));
-	QCoreApplication::processEvents();
-	// Cancelled meanwhile, or the world closed: the nodes of 'groups' may be gone.
-	if (cancelRequested_)
-	{
-		cancelRequested_ = false;
-		setUiLocked(false);
-		statusLabel_->setText(tr2("Промер отменён — дистанции не изменены.", "Probe cancelled - distances left unchanged."));
-		return;
-	}
 
 	// Cancel stops the probe, as it stops a bake.
-	auto progress = [this](int percent, const char *text) -> bool {
-		progressBar_->setValue(percent);
-		statusLabel_->setText(QString::fromUtf8(text));
-		QCoreApplication::processEvents();
-		return !cancelRequested_;
-	};
+	auto progress = [&](int percent, const char *text) { return operation.progress(groups, percent, text); };
 	// look no further than a generous slice of the model: a probe that reaches
 	// across the whole scene would just latch onto unrelated geometry
 	float maxProbe = 0.5f;
@@ -2665,9 +2651,8 @@ void BakerWindow::onAutoCage()
 
 	const std::map<int, Unigine::Math::vec2> probed =
 		BakeCore::suggestPartCage(groups, maxProbe, progress);
-
+	if (!operation.valid()) return;
 	progressBar_->setValue(0);
-	setUiLocked(false);
 	if (cancelRequested_)
 	{
 		cancelRequested_ = false;
@@ -2722,8 +2707,7 @@ void BakerWindow::onAutoCage()
 
 void BakerWindow::startBake()
 {
-	if (baking_)
-		return;
+	if (baking_ || uiLocked_ || finishing_ || shuttingDown_) return;
 
 	// with every map unchecked the bake would trace the whole model and write
 	// nothing, which looks like a failure rather than an empty selection
@@ -2784,53 +2768,13 @@ void BakerWindow::startBake()
 
 		if (nameGroups())
 		{
-			// pair the parts by normalized names; group order follows the lows
-			std::vector<QString> keys;
-			auto findKey = [&keys](const QString &k) -> int {
-				for (size_t i = 0; i < keys.size(); i++)
-					if (keys[i] == k)
-						return int(i);
-				return -1;
-			};
-			for (const auto &low : lows)
-			{
-				const QString k = bakeGroupKey(low->getName());
-				int i = findKey(k);
-				if (i < 0)
-				{
-					keys.push_back(k);
-					bakeGroups.push_back(BakeCore::BakeGroup());
-					i = int(keys.size()) - 1;
-				}
-				bakeGroups[i].lows.push_back(low);
-			}
-			QStringList unmatchedHighs;
-			for (const auto &high : highs)
-			{
-				const int i = findKey(bakeGroupKey(high->getName()));
-				if (i >= 0)
-					bakeGroups[i].highs.push_back(high);
-				else
-					unmatchedHighs << QString::fromUtf8(high->getName());
-			}
-			QStringList unmatchedLows;
-			for (size_t i = 0; i < bakeGroups.size(); i++)
-				if (bakeGroups[i].highs.empty())
-					for (const auto &low : bakeGroups[i].lows)
-						unmatchedLows << QString::fromUtf8(low->getName());
-			if (!unmatchedLows.isEmpty())
+			const auto missing = groupByName({std::move(highs),std::move(lows)},bakeGroups);
+			if (!missing.isEmpty())
 			{
 				statusLabel_->setText(tr2("Нет high-пары по имени для: %1",
-					"No high match by name for: %1").arg(unmatchedLows.join(", ")));
+					"No high match by name for: %1").arg(missing.join(", ")));
 				return;
 			}
-			if (!unmatchedHighs.isEmpty())
-				Unigine::Log::warning("Baker: high parts with no low match by name (skipped): %s\n",
-					unmatchedHighs.join(", ").toUtf8().constData());
-			for (size_t i = 0; i < bakeGroups.size(); i++)
-				Unigine::Log::message("Baker: name group \"%s\": %d high, %d low\n",
-					keys[i].toUtf8().constData(),
-					int(bakeGroups[i].highs.size()), int(bakeGroups[i].lows.size()));
 		}
 		else
 		{
@@ -3126,6 +3070,13 @@ void BakerWindow::abortCapture(const QString &reason)
 	statusLabel_->setText(reason);
 }
 
+static void showBakeWarning(QWidget *parent, const QString &text)
+{
+	auto *warning = new QMessageBox(QMessageBox::Warning, "Texture Baker", text, QMessageBox::Ok, parent);
+	warning->setAttribute(Qt::WA_DeleteOnClose);
+	warning->open();
+}
+
 void BakerWindow::failCapture(const char *what)
 {
 	Unigine::Log::error("Baker: %s: the bake is stopped, no file is written\n", what);
@@ -3133,7 +3084,7 @@ void BakerWindow::failCapture(const char *what)
 		"Запустите ещё раз или выключите \"Как в рендере\" на вкладке Debug.",
 		"Baking stopped: the engine did not make the GPU captures of the materials. No file was changed. "
 		"Try again, or turn As Rendered off in the Debug tab."));
-	QMessageBox::warning(this, "Texture Baker", statusLabel_->text());
+	showBakeWarning(this, statusLabel_->text());
 }
 
 void BakerWindow::onCaptureTick()
@@ -3272,22 +3223,8 @@ void BakerWindow::onCaptureTick()
 
 void BakerWindow::runBake()
 {
-	// Busy until the very end, whatever way it returns.
-	struct Finishing
-	{
-		BakerWindow *window;
-		explicit Finishing(BakerWindow *w) : window(w)
-		{
-			window->finishing_ = true;
-			window->setProperty("artist_tool_busy", true);
-		}
-		~Finishing()
-		{
-			window->finishing_ = false;
-			// Bake is pressed again only now, with the textures imported.
-			window->setUiLocked(window->uiLocked_);
-		}
-	} finishing(this);
+	if (finishing_ || shuttingDown_) return;
+	Operation operation(this);
 
 	// re-resolve everything by ID: nodes may have been deleted while the GPU
 	// captures were in flight
@@ -3309,24 +3246,37 @@ void BakerWindow::runBake()
 		groups.push_back(std::move(g));
 	}
 
-	settings_.gpuCaptures = &captures_;
-
-	auto progress = [this](int percent, const char *text) -> bool {
-		// the capture phase already filled the first progressBase_ percent
-		progressBar_->setValue(progressBase_ + percent * (100 - progressBase_) / 100);
-		statusLabel_->setText(QString::fromUtf8(text));
-		QCoreApplication::processEvents();
-		return !cancelRequested_;
+	if (!operation.running(groups))
+	{
+		abortCapture(tr2("Нода удалена во время запекания.", "A node was deleted during baking."));
+		return;
+	}
+	auto captures = std::move(captures_);
+	auto settings = settings_;
+	settings.gpuCaptures = &captures;
+	const int base = progressBase_;
+	auto progress = [&](int percent, const char *text) {
+		return operation.progress(groups, base + percent * (100 - base) / 100, text);
 	};
-
-	BakeCore::Result result = BakeCore::bake(groups, settings_, progress);
-	settings_.gpuCaptures = nullptr;
-	captures_.clear();
-
+	const auto confirm = [&](const std::vector<Unigine::String> &existing) {
+		if (!operation.running(groups)) return false;
+		if (!existing.empty())
+		{
+			QStringList paths;
+			for (const auto &path : existing) paths << QString::fromUtf8(path.get());
+			const auto answer = QMessageBox::question(this, "Texture Baker",
+				tr2("Заменить существующие текстуры?\n%1", "Replace existing textures?\n%1").arg(paths.join('\n')),
+				QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+			if (answer != QMessageBox::Yes || !operation.running(groups)) return false;
+		}
+		cancelButton_->setEnabled(false);
+		return true;
+	};
+	BakeCore::Result result = BakeCore::bake(groups, settings, progress, confirm);
+	if (!operation.valid()) return;
+	captures.clear();
 	baking_ = false;
-	setUiLocked(false);
-
-	if (result.cancelled)
+	if (result.cancelled || (!result.success && !operation.running(groups)))
 	{
 		progressBar_->setValue(0);
 		statusLabel_->setText(tr2("Запекание отменено.", "Baking cancelled."));
@@ -3336,7 +3286,7 @@ void BakerWindow::runBake()
 	{
 		progressBar_->setValue(0);
 		statusLabel_->setText(tr2("Ошибка: %1", "Error: %1").arg(QString::fromUtf8(result.error.get())));
-		QMessageBox::warning(this, "Texture Baker", statusLabel_->text());
+		showBakeWarning(this, statusLabel_->text());
 		return;
 	}
 
@@ -3344,8 +3294,9 @@ void BakerWindow::runBake()
 	// referencing a not-yet-imported file binds it raw, bypassing the import
 	// pipeline (normal maps render broken until reimported). New files need
 	// importAssetSync — reimport fails on unknown assets.
+	progressBar_->setValue(100);
 	statusLabel_->setText(tr2("Импорт текстур...", "Importing textures..."));
-	QCoreApplication::processEvents();
+	statusLabel_->repaint();
 	QStringList notImported;
 	for (const Unigine::String &path : {result.albedoPath, result.shadingPath, result.normalPath, result.emissionPath})
 	{
@@ -3355,6 +3306,7 @@ void BakerWindow::runBake()
 		const bool imported = wasAsset
 			? UnigineEditor::AssetManager::reimportAssetSync(path.get())
 			: UnigineEditor::AssetManager::importAssetSync(path.get());
+		if (!operation.valid()) return;
 		if (!imported)
 		{
 			Unigine::Log::warning("Baker: %s failed for \"%s\"\n",
@@ -3373,16 +3325,21 @@ void BakerWindow::runBake()
 	}
 
 	statusLabel_->setText(tr2("Назначение материала...", "Assigning the material..."));
-	QCoreApplication::processEvents();
-	// The world changed while the textures were imported: its nodes are gone.
-	if (worldChanged_)
+	if (!operation.running(groups))
 	{
-		statusLabel_->setText(tr2("Мир сменился: текстуры сохранены, материал не назначен.",
-			"The world changed: the textures are saved, the material is not assigned."));
+		statusLabel_->setText(tr2("Сцена изменилась: текстуры сохранены, материал не назначен.",
+			"The scene changed: textures were saved, the material was not assigned."));
 		return;
 	}
 	BakeCore::assignMaterial(groups, result);
-
+	if (!operation.valid()) return;
+	if (result.materialPath.empty())
+	{
+		progressBar_->setValue(0);
+		statusLabel_->setText(tr2("Текстуры сохранены, но не удалось записать материал. Подробности в консоли.",
+			"Textures saved, but writing the material failed. See the console."));
+		return;
+	}
 	QString report = tr2("Готово. Сохранено:", "Done. Saved:");
 	if (!result.albedoPath.empty())
 		report += QString("\n  %1").arg(QString::fromUtf8(result.albedoPath.get()));
@@ -3392,10 +3349,7 @@ void BakerWindow::runBake()
 		report += QString("\n  %1").arg(QString::fromUtf8(result.normalPath.get()));
 	if (!result.emissionPath.empty())
 		report += QString("\n  %1").arg(QString::fromUtf8(result.emissionPath.get()));
-	if (!result.materialPath.empty())
-		report += tr2("\nМатериал: %1", "\nMaterial: %1").arg(QString::fromUtf8(result.materialPath.get()));
-	else
-		report += tr2("\nМатериал не создан: подробности в консоли.", "\nThe material was not made: see the console.");
+	report += tr2("\nМатериал: %1", "\nMaterial: %1").arg(QString::fromUtf8(result.materialPath.get()));
 	if (result.uvTransformKept)
 		report += tr2("\nУ материала тайлинг (uv_transform), а запечены не все его карты: тайлинг оставлен, "
 			"новые карты тоже тайлятся. Запеките все карты.",

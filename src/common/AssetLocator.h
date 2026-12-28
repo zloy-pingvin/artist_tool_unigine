@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QObject>
 #include <QPoint>
+#include <QSettings>
 
 class QMenu;
 
@@ -20,9 +21,17 @@ namespace ArtistTool
 // end of the context menu of nodes in the viewport and the World Hierarchy.
 class AssetLocator : public QObject
 {
+	Q_OBJECT
 public:
 	explicit AssetLocator(QObject *parent = nullptr);
 	~AssetLocator() override;
+	bool isEnabled() const { return enabled_; }
+	void setEnabled(bool enabled);
+
+signals:
+	void removeMenuItems();
+
+public:
 
 	// The asset a node is made of: the .node of a Node Reference, the mesh of a mesh
 	// object; for a node inside a Node Reference - the asset of that reference. Empty
@@ -50,6 +59,8 @@ private:
 	QElapsedTimer right_press_time_;
 
 	Unigine::EventConnections connections_;
+	QSettings settings_{"zloy_pingvin", "artist_tool"};
+	bool enabled_{};
 };
 
 } // namespace ArtistTool

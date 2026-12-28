@@ -41,6 +41,7 @@ namespace ArtistTool
 class MeasureTool final : public QObject
 {
 public:
+	static void drawRuler(const Unigine::Math::Vec3 *start, const Unigine::Math::Vec3 *cursor);
 	enum Mode
 	{
 		MODE_DISTANCE = 0,
@@ -153,6 +154,12 @@ protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+#ifdef _WIN32
+	static int slow_mouse_speed(int speed);
+#endif
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
 	// What the point under the mouse is on.
 	enum SnapKind
 	{
@@ -191,10 +198,12 @@ private:
 	void update_drag();
 	void update_loupe();
 	void hide_loupe();
+	void clear_world();
 	void draw() const;
 	void draw_measurement(int index) const;
-	void draw_ring(const Unigine::Math::Vec3 &position, float radius, const Unigine::Math::vec4 &color) const;
-	void draw_label(const Unigine::Math::Vec3 &position, const QString &text, const Unigine::Math::vec4 &color) const;
+	static void draw_ring(const Unigine::Math::Vec3 &position, float radius, const Unigine::Math::vec4 &color);
+	static void draw_label(const Unigine::Math::Vec3 &position, const QString &text, const Unigine::Math::vec4 &color);
+	static void draw_distance(const Unigine::Math::Vec3 &a, const Unigine::Math::Vec3 &b, bool preview);
 	void draw_angle(const Unigine::Math::Vec3 &a, const Unigine::Math::Vec3 &corner, const Unigine::Math::Vec3 &b,
 		const Unigine::Math::vec4 &color) const;
 	void draw_lock(const Unigine::Math::Vec3 &anchor) const;
@@ -202,6 +211,7 @@ private:
 	void draw_figure(const Unigine::Math::Vec3 &base, double height, const Unigine::Math::vec4 &color) const;
 	// The mouse wheel in the Person mode: true if it has been taken.
 	bool wheel_figure_height(QObject *watched, const QWheelEvent *wheel);
+	void adjust_figure_height(int figure, int steps);
 
 	// Where a point put by the mouse at 'position' of the viewport goes: the snap
 	// ('skip' is a point not snapped to, the dragged one) and the lock from the anchor.
@@ -285,6 +295,7 @@ private:
 	mutable QString shown_signature_;
 
 	Unigine::EventConnections connections_;
+	Unigine::EventConnections world_connections_;
 };
 
 } // namespace ArtistTool

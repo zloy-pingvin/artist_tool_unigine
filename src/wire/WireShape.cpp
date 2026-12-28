@@ -317,6 +317,7 @@ void addWireGeometry(const WireSpan &span, const WireLook &look, const Math::Vec
 	// The strips: one for a ribbon, two at a right angle for a cross. Every strip goes
 	// across the wire from one edge to the other; its normal is across the strip.
 	const int strips = look.shape == WIRE_SHAPE_CROSS ? 2 : 1;
+	const int columns = look.shape == WIRE_SHAPE_RIBBON && look.ribbon_center_edge ? 3 : 2;
 	for (int strip = 0; strip < strips; ++strip)
 	{
 		const int base = mesh->getNumVertex(surface);
@@ -325,11 +326,28 @@ void addWireGeometry(const WireSpan &span, const WireLook &look, const Math::Vec
 			const BendFrame f = wireFrame(span, span.distances[i]);
 			const Math::vec3 across = strip == 0 ? f.right : f.up;
 			const Math::vec3 normal = strip == 0 ? f.up : -f.right;
-			for (int side = 0; side < 2; ++side)
+			const double t = span.distances[i] / span.length;
+			const float bend = columns == 3 ? look.ribbon_bend * span.thickness_scale : 0.0f;
+			const float height = bend * float(4.0 * t * (1.0 - t));
+			for (int j = 0; j < columns; ++j)
 			{
-				mesh->addVertex(Math::vec3(f.position - pivot) + across * (side == 0 ? -half : half), surface);
-				mesh->addNormal(normal, surface);
-				const Math::vec2 uv = uv_at(i, float(side));
+				const float u = float(j) / float(columns - 1);
+				const float side = 2.0f * u - 1.0f;
+				Math::vec3 vertex = Math::vec3(f.position - pivot) + across * (side * half);
+				Math::vec3 vertex_normal = normal;
+				if (bend != 0.0f)
+				{
+					if (j == 1)
+					{
+						vertex += normal * height;
+						const float slope = float(4.0 * bend * (1.0 - 2.0 * t) / span.length);
+						vertex_normal = unit(normal - f.forward * slope, normal);
+					} else
+						vertex_normal = unit(normal + across * (side * height / half), normal);
+				}
+				mesh->addVertex(vertex, surface);
+				mesh->addNormal(vertex_normal, surface);
+				const Math::vec2 uv = uv_at(i, u);
 				mesh->addTexCoord0(uv, surface);
 				mesh->addTexCoord1(uv, surface);
 				mesh->addColor(color_at(i), surface);
@@ -337,12 +355,13 @@ void addWireGeometry(const WireSpan &span, const WireLook &look, const Math::Vec
 		}
 		for (int i = 0; i + 1 < rows; ++i)
 		{
-			const int a = base + i * 2;
-			const int b = a + 1;
-			const int c = a + 2;
-			const int d = a + 3;
-			for (int index : {a, b, c, c, b, d})
-				mesh->addIndex(index, surface);
+			for (int j = 0; j + 1 < columns; ++j)
+			{
+				const int a = base + i * columns + j;
+				const int c = a + columns;
+				for (int index : {a, a + 1, c, c, a + 1, c + 1})
+					mesh->addIndex(index, surface);
+			}
 		}
 	}
 }
@@ -408,7 +427,7 @@ void paintWireColors(const WireSpan &span, const Math::Vec3 &pivot, const MeshPt
 	}
 }
 
-WireSpan simplifyWire(const WireSpan &span, int factor)
+WireSpan simplifyWire(const WireSpan &span, int factor, bool keep_middle)
 {
 	WireSpan result = span;
 	if (span.isEmpty() || factor <= 1)
@@ -417,11 +436,20 @@ WireSpan simplifyWire(const WireSpan &span, int factor)
 	result.distances.clear();
 	result.tangents.clear();
 	const int last = int(span.samples.size()) - 1;
+	int middle = -1;
+	if (keep_middle && last > 1 && last <= factor)
+	{
+		const double halfway = span.length * 0.5;
+		const auto it = std::lower_bound(span.distances.begin(), span.distances.end(), halfway);
+		middle = qBound(1, int(it - span.distances.begin()), last - 1);
+		if (middle > 1 && halfway - span.distances[middle - 1] < span.distances[middle] - halfway)
+			--middle;
+	}
 	for (int i = 0; i <= last; ++i)
 	{
 		// The ends, every factor-th joint, and where the wire starts and stops lying on the
 		// ground: it would go through the ground without them.
-		bool keep = i == last || i % factor == 0;
+		bool keep = i == last || i == middle || i % factor == 0;
 		for (const QPair<double, double> &rest : span.rests)
 			keep = keep || span.distances[i] == rest.first || span.distances[i] == rest.second;
 		if (!keep)
@@ -445,7 +473,7 @@ int wireTriangles(const WireSpan &span, const WireLook &look)
 	case WIRE_SHAPE_CROSS:
 		return segments * 4;
 	case WIRE_SHAPE_RIBBON:
-		return segments * 2;
+		return segments * (look.ribbon_center_edge ? 4 : 2);
 	case WIRE_SHAPE_TUBE:
 		return segments * qBound(3, look.sides, 64) * 2;
 	default:

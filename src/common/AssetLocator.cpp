@@ -2,6 +2,7 @@
 #include "Localization.h"
 #include "PlaceableAsset.h"
 #include "ViewportPicking.h"
+#include "UiHelpers.h"
 
 #include <editor/UnigineAssetManager.h>
 #include <editor/UnigineSelection.h>
@@ -18,6 +19,7 @@
 #include <QEvent>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QPointer>
 
 #include <cstring>
 
@@ -67,6 +69,8 @@ const char *file_of_node(const NodePtr &node)
 AssetLocator::AssetLocator(QObject *parent)
 	: QObject(parent)
 {
+	beginProjectGroup(settings_, "asset_navigation", {});
+	enabled_ = settings_.value("show_node_asset", true).toBool();
 	// The hotkey. The editor keeps the key the user gives it in the hotkey settings,
 	// so the default is set only while the shortcut has none.
 	ShortcutContextPtr context = ShortcutManager::hasContext(SHORTCUT_CONTEXT)
@@ -89,20 +93,41 @@ AssetLocator::AssetLocator(QObject *parent)
 				shortcut->setKey(Input::KEY_F);
 				shortcut->setModifierMask(Shortcut::MODIFIER_MASK_CTRL | Shortcut::MODIFIER_MASK_SHIFT);
 			}
-			shortcut->setEnabled(true);
+			shortcut->setEnabled(enabled_);
 			shortcut->getEventPressed().connect(connections_, [this]() { showSelectedAsset(); });
 		}
-		context->setEnabled(true);
-		context->setActive(true);
+		context->setEnabled(enabled_);
+		context->setActive(enabled_);
 	}
 
 	// The menu item.
-	qApp->installEventFilter(this);
+	if (enabled_) qApp->installEventFilter(this);
+}
+
+void AssetLocator::setEnabled(bool enabled)
+{
+	if (enabled_ == enabled) return;
+	enabled_ = enabled;
+	settings_.setValue("show_node_asset", enabled);
+	if (auto context = ShortcutManager::getContext(SHORTCUT_CONTEXT))
+	{
+		if (auto shortcut = context->getShortcut(SHORTCUT_ID)) shortcut->setEnabled(enabled);
+		context->setEnabled(enabled);
+		context->setActive(enabled);
+	}
+	if (enabled) qApp->installEventFilter(this);
+	else
+	{
+		qApp->removeEventFilter(this);
+		right_press_time_.invalidate();
+		emit removeMenuItems();
+	}
 }
 
 AssetLocator::~AssetLocator()
 {
 	qApp->removeEventFilter(this);
+	emit removeMenuItems();
 	connections_.disconnectAll();
 	if (ShortcutManager::hasContext(SHORTCUT_CONTEXT))
 		ShortcutManager::removeContext(SHORTCUT_CONTEXT);
@@ -184,13 +209,18 @@ bool AssetLocator::eventFilter(QObject *watched, QEvent *event)
 void AssetLocator::add_menu_item(QMenu *menu)
 {
 	menu->setProperty(MENU_ITEM_PROPERTY, true);
-	menu->addSeparator();
+	QPointer<QAction> separator = menu->addSeparator();
 	// No icon: the other items of the editor's menu have none.
 	QAction *action = menu->addAction(uiText("Show Asset in Asset Browser", "Показать ассет в Asset Browser"));
 	action->setToolTip(uiText(
 		"<p>Select the asset the node is made of (its .node or mesh) in the Asset Browser.</p>",
 		"<p>Выделить в Asset Browser ассет, из которого сделана нода (её .node или меш).</p>"));
 	connect(action, &QAction::triggered, this, [this]() { showSelectedAsset(); });
+	connect(this, &AssetLocator::removeMenuItems, action, [menu, separator, action] {
+		menu->setProperty(MENU_ITEM_PROPERTY, false);
+		delete separator;
+		delete action;
+	});
 }
 
 } // namespace ArtistTool

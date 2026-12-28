@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CurveEditor.h"
+#include "PreviewVisibility.h"
 #include "MeshBender.h"
 #include "WireShape.h"
 
@@ -25,6 +26,8 @@
 namespace ArtistTool
 {
 
+struct CurveParent;
+
 struct PieceState;
 
 // How the sag of a wire is set.
@@ -47,6 +50,13 @@ enum WireTwistMode
 	WIRE_TWIST_PER_UNIT = 0,
 	// Turns from one end of a wire to the other, whatever its length.
 	WIRE_TWIST_PER_SPAN,
+};
+
+enum WireEndOrientation
+{
+	WIRE_END_FREE = 0,
+	WIRE_END_SAME,
+	WIRE_END_FLIPPED,
 };
 
 // What is drawn over the wires in the viewport.
@@ -81,6 +91,7 @@ struct WirePolePart
 	int source_kind{0};
 	QString source_name;
 	WirePoleRole role{WIRE_POLE_PATTERN};
+	float end_offset{0.0f};
 };
 
 // How the wires of a line are made. Stored in the root node of the line.
@@ -124,18 +135,22 @@ struct WireSettings
 	// The width of a strip, the diameter of a tube, in units.
 	float thickness{0.04f};
 	int sides{4};
+	bool ribbon_center_edge{false};
+	float ribbon_bend{0.005f};
 	// The turn of the shape about the wire at its start, in degrees; with
 	// random_rotation, every wire gets a turn of its own instead.
 	float rotation{0.0f};
 	bool random_rotation{false};
 	WireTwistMode twist_mode{WIRE_TWIST_PER_SPAN};
+	WireEndOrientation end_orientation{WIRE_END_FREE};
 	// Turns by the mode; negative - the other way.
 	float twist{0.0f};
 	// The most a strip or a tube turns by the twist from one joint to the next, in degrees:
 	// a long segment gets joints in between. 0 - no joints for the twist.
 	float twist_step{90.0f};
-	// Both ends of every wire start this many units away from their attach points, toward
-	// each other: a chain tied to the middle of a post starts at its surface, not inside it.
+	bool random_twist{false};
+	// Distance from each attach point along the pole's forward axis: positive at the
+	// start of a span, negative at its end. A bare curve uses the span direction.
 	// 0 - right at the points.
 	float end_offset{0.0f};
 	// The length of the wire one repeat of the texture takes, in units.
@@ -264,13 +279,10 @@ public:
 	// Removes the curve of the current line and keeps its poles and its generated mesh:
 	// they go on as ordinary nodes, in a node of the name of the line.
 	bool removeLineCurve();
-	// The node new lines (and the copies of lines) are put into; none - the root of the
-	// world. It can not be a part of a line.
-	bool setParentNode(const Unigine::NodePtr &node);
-	Unigine::NodePtr getParentNode() const;
+	static const CurveParent curveParent;
 
 	// A line drawn as a curve: while on, a left click on a surface in a viewport adds a
-	// point at the end of the curve, a pole stands there; with Ctrl it is a corner. A
+	// corner point at the end of the curve, a pole stands there; with Ctrl it is smooth. A
 	// line made by createLine() that is left without points is removed.
 	void setAddingPoints(bool adding);
 	bool isAddingPoints() const { return editor_.isAddingPoints(); }
@@ -375,6 +387,9 @@ protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
 	// An attach point found on a pole.
 	struct AttachPoint
 	{
@@ -397,6 +412,12 @@ private:
 		// And for its shape: a multiplier of the thickness, turns added to the twist.
 		double thickness_scale{1.0};
 		double twist_add{0.0};
+		Unigine::Math::Vec3 offset_from{0, 0, 0};
+		Unigine::Math::Vec3 offset_to{0, 0, 0};
+		bool hasOffsets() const
+		{
+			return offset_from != Unigine::Math::Vec3_zero || offset_to != Unigine::Math::Vec3_zero;
+		}
 	};
 
 	// A pole of the line: the node (none - a point of the curve with no pole asset, the
@@ -410,6 +431,7 @@ private:
 		QVector<AttachPoint> points;
 		// The point of the curve whose span the pole is in; -1 - a line of poles.
 		int span{-1};
+		float end_offset{0.0f};
 	};
 	// Where a pole of a line drawn as a curve stands, and of which asset.
 	struct PoleSlot
@@ -484,7 +506,8 @@ private:
 	// The poles of the line in order, with their attach points.
 	QVector<Pole> poles() const;
 	// Where the poles of a line drawn as a curve stand.
-	QVector<PoleSlot> pole_slots() const;
+	static constexpr int MAX_POLES = 5000;
+	bool layout_poles(const CurvePoints &points, QVector<PoleSlot> &places) const;
 	// Everything the places of the poles depend on.
 	QByteArray pole_snapshot() const;
 	// Puts the poles of a line drawn as a curve where they stand: the ones that are there
@@ -499,10 +522,10 @@ private:
 	static QString axis_length_error();
 
 	// The wires the line has now, from its poles.
-	QVector<WireEnds> wire_ends() const;
+	QVector<WireEnds> wire_ends(QString &error) const;
 	// Everything the wires depend on; without the places of their ends, unless 'with_places'.
 	QByteArray snapshot(const QVector<WireEnds> &ends, bool with_places = true) const;
-	void rebuild(const QVector<WireEnds> &ends);
+	void rebuild(const QVector<WireEnds> &ends, const QString &error);
 	// The poles the line is cut into pieces at (see cuts_).
 	void find_cuts();
 
@@ -524,6 +547,7 @@ private:
 	void apply_distances(const Unigine::ObjectPtr &object) const;
 	// The same to all the pieces of the line: they get the distances at once.
 	void apply_distances_to_pieces() const;
+	Unigine::Math::Vec3 wire_mesh_pivot(const QVector<int> &wires) const;
 	// Adds the wires to the mesh, the positions relative to 'pivot'.
 	void add_wires(const QVector<int> &wires, const Unigine::Math::Vec3 &pivot, const Unigine::MeshPtr &mesh) const;
 	// The wires of every piece: those whose middle is in one square of the grid.
@@ -547,15 +571,15 @@ private:
 	Unigine::NodePtr root_;
 	// A line is the current one, whatever became of the node of root_.
 	bool line_open_{false};
-	Unigine::NodePtr parent_;
 	// The points of a line drawn as a curve.
 	CurveEditor editor_;
 	// What the poles were last put for, and where they stand then.
 	QByteArray poles_state_;
 	QVector<PoleSlot> slots_;
-	// The span of the curve every pole of the 'poles' node is in, in their order: a pole
-	// whose asset is gone leaves its slot without one.
-	QVector<int> pole_spans_;
+	bool pole_overflow_{false};
+	bool damaged_settings_{false};
+	// Slot of each generated pole, keyed by node ID even when an asset is missing.
+	QHash<int, int> pole_slots_by_id_;
 	// The rotations the points of the curve were last given or found with, by ID: a point
 	// that has another one now was turned with the manipulator.
 	QHash<int, Unigine::Math::quat> placed_points_;
@@ -598,7 +622,7 @@ private:
 
 	Unigine::ObjectMeshDynamicPtr preview_;
 	bool preview_dirty_{true};
-	QVector<int> hidden_pieces_;
+	PreviewVisibility hidden_pieces_;
 
 	WireView view_{WIRE_VIEW_SEGMENTS};
 	bool active_{false};

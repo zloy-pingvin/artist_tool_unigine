@@ -23,6 +23,8 @@ class QWidget;
 namespace ArtistTool
 {
 
+struct CurveParent;
+
 // Direction of a local axis of an object. The values are the ids of the axis buttons.
 enum AxisDirection
 {
@@ -152,10 +154,7 @@ public:
 	bool hasOldScript() const;
 	void removeOldScript();
 
-	// The node new paths (and the copies of paths) are put into; none - the root of the
-	// world. It can not be a part of a path.
-	bool setParentNode(const Unigine::NodePtr &node);
-	Unigine::NodePtr getParentNode() const;
+	static const CurveParent curveParent;
 
 	void createPath();
 	// A copy of the current path - its points, settings and pattern, no objects -
@@ -227,6 +226,9 @@ protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
 	// Where an object starts and where the next one does.
 	struct Slot
 	{
@@ -239,7 +241,6 @@ private:
 
 	Unigine::NodePtr path_node() const;
 	Unigine::NodePtr objects_node() const;
-	Unigine::NodePtr old_script_node() const;
 
 	void set_path(const Unigine::NodePtr &root);
 	// The current path is gone from the world by the tool: it is forgotten and the list
@@ -276,7 +277,6 @@ private:
 	void report(int level, const QString &text) const;
 
 	Unigine::NodePtr root_;
-	Unigine::NodePtr parent_;
 	PathSettings settings_;
 	QVector<PathPatternItem> pattern_;
 

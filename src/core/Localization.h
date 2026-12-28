@@ -33,6 +33,9 @@ public:
 	QString hotkeys(const char *en, const char *ru) const;
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
 	bool ru_labels_{false};
 	bool ru_tooltips_{false};
 };

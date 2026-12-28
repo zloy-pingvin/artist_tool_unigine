@@ -298,6 +298,22 @@ void PhysicsBrush::setSettings(const Settings &settings)
 	apply_gizmo();
 }
 
+void PhysicsBrush::adjustBrush(float step, bool height)
+{
+	if (mode_ == MODE_BRUSH && height)
+	{
+		settings_.height = clamp(settings_.height * (1.0f + step) + step * WHEEL_HEIGHT_STEP, 0.0f, 100.0f);
+		height_adjusting_ = true;
+		height_timer_.start();
+	} else
+	{
+		float &radius = mode_ == MODE_DRAG ? settings_.zone : settings_.radius;
+		radius = clamp(radius * (1.0f + step), 0.02f, 100.0f);
+	}
+	if (on_settings_changed)
+		on_settings_changed();
+}
+
 void PhysicsBrush::setMode(Mode mode)
 {
 	mode_ = mode;
@@ -398,6 +414,14 @@ void PhysicsBrush::spawn_some(int count, const SurfaceHit &hit)
 	pending_ = std::min(pending_ + count, std::max(settings_.count, int(settings_.rate)));
 	pending_point_ = hit.point;
 	pour_pending();
+}
+
+void PhysicsBrush::pour_for(float seconds, const SurfaceHit &hit)
+{
+	pour_rest_ += settings_.rate * seconds;
+	const int count = int(pour_rest_);
+	pour_rest_ -= float(count);
+	if (count > 0) spawn_some(count, hit);
 }
 
 void PhysicsBrush::pour_pending()
@@ -609,7 +633,7 @@ void PhysicsBrush::update_carry(const Vec3 &p0, const Vec3 &p1, float ifps)
 		vec3 way = vec3(on_plane - carry_center_);
 		way.z = 0.0f;
 		const float time = std::max(ifps, 1e-3f);
-		const float reach = CARRY_MAX_SPEED * time;
+		const float reach = CARRY_MAX_SPEED * drop_->physicsSpeed() * time;
 		if (length(way) > reach)
 			way *= reach / length(way);
 		carry_center_ += Vec3(way);
@@ -677,11 +701,7 @@ void PhysicsBrush::update()
 					tell_outside();
 					break;
 				}
-				pour_rest_ += settings_.rate * ifps;
-				const int count = int(pour_rest_);
-				pour_rest_ -= float(count);
-				if (count > 0)
-					spawn_some(count, hit);
+				pour_for(ifps, hit);
 			}
 			break;
 
@@ -1148,18 +1168,7 @@ bool PhysicsBrush::eventFilter(QObject *watched, QEvent *event)
 			// With the right button held it is the speed of the flying camera, with Alt the camera too.
 			if (!(wheel->modifiers() & Qt::AltModifier) && !(QApplication::mouseButtons() & Qt::RightButton) && findViewportWidget(watched))
 			{
-				if (mode_ == MODE_BRUSH && (wheel->modifiers() & Qt::ControlModifier))
-				{
-					settings_.height = clamp(settings_.height * (1.0f + step) + step * WHEEL_HEIGHT_STEP, 0.0f, 100.0f);
-					height_adjusting_ = true;
-					height_timer_.start();
-				} else
-				{
-					float &radius = mode_ == MODE_DRAG ? settings_.zone : settings_.radius;
-					radius = clamp(radius * (1.0f + step), 0.02f, 100.0f);
-				}
-				if (on_settings_changed)
-					on_settings_changed();
+				adjustBrush(step, wheel->modifiers().testFlag(Qt::ControlModifier));
 				return true;
 			}
 			break;

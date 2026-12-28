@@ -3,6 +3,10 @@
 #include "UndoActions.h"
 
 #include "NodeData.h"
+#include "PlaceableAsset.h"
+#include <UnigineNodes.h>
+#include <UnigineRender.h>
+#include <UnigineXml.h>
 
 #include <editor/UnigineActions.h>
 #include <editor/UnigineAssetManager.h>
@@ -23,6 +27,8 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QSet>
+#include <algorithm>
+#include <utility>
 
 using namespace Unigine;
 using ::UnigineEditor::AssetManager;
@@ -81,40 +87,68 @@ struct WorldOnDisk
 // would be felt in a big project.
 QHash<QString, WorldOnDisk> worlds_on_disk;
 
-void read_world(const QString &file, WorldOnDisk &world)
+bool read_world(const QString &file, WorldOnDisk &world)
 {
+	// Scan ordinary XML in-place. Large projects have thousands of .node
+	// files. Only binary XML needs a full decode through the engine.
+	QFile input(file);
+	if (!input.open(QIODevice::ReadOnly) || input.size() <= 0) return false;
+	const qint64 size = input.size();
+	const auto *mapped = input.map(0, size);
+	const QByteArray bytes = mapped ? QByteArray() : input.readAll();
+	if (!mapped && (input.error() != QFileDevice::NoError || bytes.size() != size)) return false;
+	QByteArrayView text = mapped ? QByteArrayView(reinterpret_cast<const char *>(mapped), size) : QByteArrayView(bytes);
+	String decoded;
+	const auto header = text.first(qMin(qsizetype(512), text.size()));
+	if (!(header.contains("<?xml") || header.contains("<nodes") || header.contains("<world"))
+		|| !(text.contains("</nodes>") || text.contains("</world>")))
+	{
+		const auto xml = Xml::create();
+		if (!xml->load(file.toUtf8().constData())) return false;
+		decoded = xml->getSubTree();
+		if (decoded.empty()) return false;
+		text = QByteArrayView(decoded.get(), decoded.size());
+	}
 	world.used.clear();
-	QFile in(file);
-	if (!in.open(QIODevice::ReadOnly) || in.size() == 0)
-		return;
-	const uchar *mapped = in.map(0, in.size());
-	const QByteArray whole = mapped ? QByteArray() : in.readAll();
-	const QByteArrayView text = mapped ? QByteArrayView(reinterpret_cast<const char *>(mapped), in.size()) : QByteArrayView(whole);
 
 	const QByteArrayView guid_mark("guid://");
-	const qsizetype guid_length = 40;
+	const qsizetype guid_length = UGUID::HASH_SIZE;
 	for (qsizetype at = text.indexOf(guid_mark); at >= 0; at = text.indexOf(guid_mark, at))
 	{
 		at += guid_mark.size();
-		world.used.insert(text.sliced(at, qMin(guid_length, text.size() - at)).toByteArray());
+		world.used.insert(text.sliced(at, qMin(guid_length, text.size() - at)).toByteArray().toLower());
 	}
 	const QByteArrayView mesh_mark("<mesh_name>");
 	for (qsizetype at = text.indexOf(mesh_mark); at >= 0; at = text.indexOf(mesh_mark, at))
 	{
 		at += mesh_mark.size();
 		const qsizetype value_end = text.indexOf('<', at);
-		if (value_end < 0)
-			break;
-		world.used.insert(text.sliced(at, value_end - at).toByteArray());
+		if (value_end < 0) return false;
+		world.used.insert(text.sliced(at, value_end - at).toByteArray().trimmed().toLower());
 	}
+	return true;
 }
 
 // The other worlds of the project that use the files. The list of them is the editor's, so that the
 // folders of the project are not walked through.
-void find_in_other_worlds(const QHash<QString, QString> &path_of_guid, QSet<QString> &used)
+void find_in_other_worlds(const QHash<QString, QString> &path_of_guid, QSet<QString> &used, const NodePtr &root)
 {
+	// The root's own layer is already covered by the live scene traversal.
+	QSet<QString> live_layers;
+	for (auto parent = root ? root->getParent() : NodePtr(); parent; parent = parent->getParent())
+		if (const auto layer = checked_ptr_cast<NodeLayer>(parent))
+		{
+			const auto id = guid_text(FileSystem::getGUID(layer->getNodePath()));
+			if (!id.isEmpty()) live_layers.insert(id);
+		}
 	const QString open_path = world_path();
 	const QString open_id = world_id();
+	QHash<QByteArray, QString> candidates;
+	for (auto it = path_of_guid.cbegin(); it != path_of_guid.cend(); ++it)
+	{
+		candidates.insert(it.key().toUtf8().toLower(), it.value());
+		candidates.insert(it.value().toUtf8().toLower(), it.value());
+	}
 	QElapsedTimer timer;
 	timer.start();
 	int num_read = 0;
@@ -123,32 +157,44 @@ void find_in_other_worlds(const QHash<QString, QString> &path_of_guid, QSet<QStr
 	for (const String &asset : assets)
 	{
 		const QString relative = QString::fromUtf8(asset.get());
-		if (!relative.endsWith(QString::fromUtf8(".world"), Qt::CaseInsensitive))
+		if (!relative.endsWith(".world", Qt::CaseInsensitive) && !relative.endsWith(".node", Qt::CaseInsensitive))
 			continue;
-		if (!open_path.isEmpty() && (relative.compare(open_path, Qt::CaseInsensitive) == 0
-			|| guid_text(FileSystem::getGUID(asset.get())) == open_id))
+		const auto id = guid_text(FileSystem::getGUID(asset.get()));
+		if (live_layers.contains(id) || (!open_path.isEmpty()
+			&& (relative.compare(open_path, Qt::CaseInsensitive) == 0 || (!id.isEmpty() && id == open_id))))
 			continue;
 
 		const QString file = QString::fromUtf8(FileSystem::getAbsolutePath(asset.get()).get());
 		const QFileInfo info(file);
-		if (!info.exists())
-			continue;
-		WorldOnDisk &world = worlds_on_disk[relative];
-		if (world.size != info.size() || world.modified != info.lastModified())
+		auto &world = worlds_on_disk[file];
+		if (!info.exists() || world.size != info.size() || world.modified != info.lastModified())
 		{
+			if (!info.exists() || !read_world(file, world))
+			{
+				worlds_on_disk.remove(file);
+				Log::warning("Artist Tools: cannot verify references in %s, existing meshes protected.\n",asset.get());
+				for (const auto &path : path_of_guid) used.insert(path);
+				return;
+			}
 			world.size = info.size();
 			world.modified = info.lastModified();
-			read_world(file, world);
 			++num_read;
 		}
-		for (auto it = path_of_guid.constBegin(); it != path_of_guid.constEnd(); ++it)
+		if (world.used.size() < candidates.size())
 		{
-			if (world.used.contains(it.key().toUtf8()) || world.used.contains(it.value().toUtf8()))
-				used.insert(it.value());
+			for (const auto &reference : std::as_const(world.used))
+			{
+				const auto match = candidates.constFind(reference);
+				if (match != candidates.cend()) used.insert(match.value());
+			}
 		}
+		else
+			for (auto it = candidates.cbegin(); it != candidates.cend(); ++it)
+				if (world.used.contains(it.key())) used.insert(it.value());
+		if (used.size() == path_of_guid.size()) break;
 	}
 	if (num_read > 0)
-		Log::message("Artist Tools: read %d worlds to see what uses the generated meshes, %.2f s\n", num_read, double(timer.elapsed()) / 1000.0);
+		Log::message("Artist Tools: read %d world/node files to see what uses the generated meshes, %.2f s\n", num_read, double(timer.elapsed()) / 1000.0);
 }
 
 } // namespace
@@ -180,37 +226,67 @@ UGUID guidOf(const QString &text)
 	return text.isEmpty() ? UGUID() : UGUID(text.toUtf8().constData());
 }
 
-bool writeMeshFiles(const QString &folder, const QString &base, const QVector<MeshPtr> &meshes,
-	SetFilesAction *&action, QStringList &files, QVector<bool> &existed, QString &error)
+QString defaultGeneratedFolder(const char *name)
 {
-	QStringList fresh;
-	const auto give_up = [&](const QString &text) {
-		action->undo();
-		delete action;
-		action = nullptr;
-		for (const QString &written : fresh)
-			QFile::remove(dataPath() + written);
-		error = text;
+	const QString world = QDir::fromNativeSeparators(QString::fromUtf8(FileSystem::getVirtualPath(World::getPath()).get()));
+	const QString folder = QFileInfo(world).path();
+	return world.isEmpty() || folder == "." || QDir::isAbsolutePath(folder)
+		? QString::fromUtf8(name) : folder + '/' + QString::fromUtf8(name);
+}
+
+QString generatedFolderFromDisk(const QString &absolute_path)
+{
+	const auto folder = QDir(dataPath()).relativeFilePath(QDir::fromNativeSeparators(absolute_path));
+	if (QDir::isAbsolutePath(folder) || folder == ".." || folder.startsWith("../")) return {};
+	return folder;
+}
+
+bool showGeneratedAsset(const NodePtr &root, const char *files)
+{
+	for (const auto &file : dataString(root, files).split('\n', Qt::SkipEmptyParts))
+		if (showAssetInBrowser(AssetManager::getAssetGUIDFromPath(file.toUtf8().constData()))) return true;
+	return false;
+}
+
+bool writeMeshFiles(const QString &folder, const QString &base, const QVector<MeshPtr> &meshes,
+	MeshFileHistory &history, QStringList &files, QString &error)
+{
+	QSet<QString> fresh;
+	const auto give_up = [&](const QString &file) {
+		bool ok = history.restore(false, true);
+		for (const auto &written : fresh)
+		{
+			if (AssetManager::isAsset(written.toUtf8().constData()))
+				ok &= AssetManager::removeAssetSync(written.toUtf8().constData());
+			else if (QFileInfo::exists(dataPath()+written))
+				ok &= QFile::remove(dataPath()+written);
+		}
+		error = uiText("Cannot save or import %1.", "Не удалось записать или импортировать %1.").arg(file);
+		if (!ok) error += uiText(" File rollback incomplete. Check the log.", " Не все файлы восстановлены. Проверьте лог.");
 		return false;
 	};
 	for (int piece = 0; piece < meshes.size(); ++piece)
 	{
-		const QString file = assetFile(folder, base, piece);
-		existed.append(AssetManager::isAsset(file.toUtf8().constData()));
-		if (QFileInfo::exists(dataPath() + file))
+		const auto file = assetFile(folder, base, piece);
+		const bool replacing = QFileInfo::exists(dataPath()+file);
+		if (replacing)
 		{
-			if (!action->before(file))
-				return give_up(uiText("Could not read %1, Ctrl+Z could not bring it back. Nothing was changed.",
-					"Не удалось прочитать %1, Ctrl+Z не смог бы его вернуть. Ничего не изменено.").arg(file));
-		} else
-			fresh.append(file);
-		if (!meshes[piece]->save((dataPath() + file).toUtf8().constData()))
-			return give_up(uiText("Could not save %1. Nothing was changed.", "Не удалось сохранить %1. Ничего не изменено.").arg(file));
-		if (!action->after(file))
-			return give_up(uiText("Could not read %1 after saving it. Nothing was changed.",
-				"Не удалось прочитать %1 после сохранения. Ничего не изменено.").arg(file));
+			if (!AssetManager::isAsset(file.toUtf8().constData()) || !history.before(file)) return give_up(file);
+		}
+		else fresh.insert(file);
+		if (!meshes[piece]->save((dataPath()+file).toUtf8().constData())
+			|| (replacing && !history.after(file))) return give_up(file);
 		files.append(file);
 	}
+	for (const auto &file : files)
+	{
+		const auto path = file.toUtf8();
+		if (fresh.contains(file) && !AssetManager::importAssetSync(path.constData())) return give_up(file);
+		const auto id = AssetManager::getAssetGUIDFromPath(path.constData());
+		if (!id.isValid() || FileSystem::guidToPath(id).empty()) return give_up(file);
+	}
+	for (const auto &file : files)
+		if (!fresh.contains(file)) Render::reloadResource(file.toUtf8().constData());
 	return true;
 }
 
@@ -228,7 +304,7 @@ QStringList ownFiles(const QStringList &paths, const QStringList &guids)
 	for (int i = 0; i < paths.size(); ++i)
 	{
 		const QString remembered = i < guids.size() ? guids[i] : QString();
-		if (remembered.isEmpty() || guid_text(AssetManager::getAssetGUIDFromPath(paths[i].toUtf8().constData())) == remembered)
+		if (!remembered.isEmpty() && guid_text(AssetManager::getAssetGUIDFromPath(paths[i].toUtf8().constData())) == remembered)
 			own.append(paths[i]);
 	}
 	return own;
@@ -279,7 +355,7 @@ QSet<QString> filesUsedOutside(const QStringList &paths, const NodePtr &root)
 			used.insert(it.value());
 	}
 
-	find_in_other_worlds(path_of_guid, used);
+	find_in_other_worlds(path_of_guid, used, root);
 	return used;
 }
 
@@ -301,11 +377,12 @@ QStringList ownGeneratedFiles(const NodePtr &root, const GeneratedData &data, bo
 QString pickBaseName(const NodePtr &root, const GeneratedData &data, bool own, const QString &folder,
 	const QString &name, int num_pieces, const QStringList &own_files)
 {
+	const QSet<QString> owned(own_files.cbegin(), own_files.cend());
 	const auto free_name = [&](const QString &base) {
 		for (int piece = 0; piece < num_pieces; ++piece)
 		{
 			const QString file = assetFile(folder, base, piece);
-			if (own_files.contains(file))
+			if (owned.contains(file))
 				continue;
 			if (AssetManager::isExist(file.toUtf8().constData()) || QFileInfo::exists(dataPath() + file))
 				return false;
@@ -324,10 +401,14 @@ QString pickBaseName(const NodePtr &root, const GeneratedData &data, bool own, c
 QStringList generatedFileList(const QStringList &written, const QStringList &old_files)
 {
 	QStringList all = written;
+	QSet<QString> seen(written.begin(), written.end());
 	for (const QString &file : old_files)
 	{
-		if (!all.contains(file) && AssetManager::isAsset(file.toUtf8().constData()))
+		if (!seen.contains(file) && AssetManager::isAsset(file.toUtf8().constData()))
+		{
+			seen.insert(file);
 			all.append(file);
+		}
 	}
 	return all;
 }
@@ -346,32 +427,61 @@ void setGeneratedData(SetNodeDataAction *action, const NodePtr &root, const Gene
 	action->set(root, data.owner, owner);
 }
 
-void commitGenerate(SetFilesAction *files, const QVector<NodePtr> &kept, const QVector<PieceState> &kept_before,
+void GenerationAction::add(::UnigineEditor::Action *step)
+{
+	std::unique_ptr<::UnigineEditor::Action> owned(step);
+	if (!step->validate()) return;
+	step->apply();
+	steps_.emplace_back(std::move(owned));
+}
+
+bool GenerationAction::ready() const
+{
+	return std::all_of(steps_.begin(), steps_.end(), [](const auto &step) { return step->validate(); });
+}
+
+void GenerationAction::restoreNodes(bool after)
+{
+	if (after)
+		for (const auto &step : steps_) step->redo();
+	else
+		for (auto i = steps_.rbegin(); i != steps_.rend(); ++i) (*i)->undo();
+	applied_ = after;
+}
+
+void GenerationAction::undo()
+{
+	if (applied_ && ready() && files.restore(false)) restoreNodes(false);
+}
+
+void GenerationAction::redo()
+{
+	if (!applied_ && ready() && files.restore(true)) restoreNodes(true);
+}
+
+void commitGenerate(GenerationAction &edit, const QVector<NodePtr> &kept, const QVector<PieceState> &kept_before,
 	const QVector<Math::Mat4> &kept_transforms, const Vector<NodePtr> &created, const Vector<NodePtr> &removed,
 	SetNodeDataAction *data)
 {
 	SetPiecesAction *pieces = new SetPiecesAction;
 	for (int i = 0; i < kept.size(); ++i)
 		pieces->add(kept[i], kept_before[i]);
-	pieces->setFiles(files);
 
 	using namespace ::UnigineEditor;
-	Undo::begin();
 	if (pieces->isEmpty())
 		delete pieces;
 	else
-		Undo::apply(pieces);
+		edit.add(pieces);
 	for (int i = 0; i < kept.size(); ++i)
 	{
 		if (kept[i]->getWorldTransform() != kept_transforms[i])
-			Undo::apply(new SetNodeTransformAction(kept[i], kept_transforms[i]));
+			edit.add(new SetNodeTransformAction(kept[i], kept_transforms[i]));
 	}
 	if (created.size())
-		Undo::apply(new CreateNodesAction(created));
+		edit.add(new CreateNodesAction(created));
 	if (removed.size())
-		Undo::apply(new RemoveNodesAction(removed));
-	SetNodeDataAction::push(data, false);
-	Undo::commit();
+		edit.add(new RemoveNodesAction(removed));
+	edit.add(data);
 }
 
 } // namespace ArtistTool

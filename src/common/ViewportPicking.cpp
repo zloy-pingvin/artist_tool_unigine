@@ -37,29 +37,9 @@ const int MATCH_TOLERANCE = 2;
 // How far from the camera a ray starts to be a ray from it.
 const double RAY_FROM_CAMERA_DISTANCE = 1e-3;
 
-int surface_type_of(const ObjectPtr &object)
-{
-	switch (object->getType())
-	{
-		case Node::OBJECT_MESH_STATIC:       return SurfaceFilter::MESH_STATIC;
-		case Node::OBJECT_MESH_SKINNED:
-		case Node::OBJECT_MESH_SKINNED_LEGACY: return SurfaceFilter::MESH_SKINNED;
-		case Node::OBJECT_MESH_DYNAMIC:      return SurfaceFilter::MESH_DYNAMIC;
-		case Node::OBJECT_MESH_CLUSTER:
-		case Node::OBJECT_MESH_SPLINE_CLUSTER: return SurfaceFilter::MESH_CLUSTER;
-		case Node::OBJECT_MESH_CLUTTER:      return SurfaceFilter::MESH_CLUTTER;
-		case Node::OBJECT_LANDSCAPE_TERRAIN:
-		case Node::OBJECT_TERRAIN_GLOBAL:    return SurfaceFilter::TERRAIN;
-		case Node::OBJECT_WATER_GLOBAL:
-		case Node::OBJECT_WATER_MESH:        return SurfaceFilter::WATER;
-		case Node::OBJECT_CLOUD_LAYER:       return SurfaceFilter::CLOUDS;
-		default:                             return 0;
-	}
-}
-
 bool is_object_allowed(const ObjectPtr &object, const SurfaceFilter &filter)
 {
-	if ((surface_type_of(object) & filter.surface_types) == 0)
+	if ((surfaceFilterType(object) & filter.surface_types) == 0)
 		return false;
 	if (filter.only_immovable && !object->isImmovable())
 		return false;
@@ -78,7 +58,7 @@ bool is_ignored(const NodePtr &node, const Vector<NodePtr> &ignore)
 
 // Keeps the hit closest to p0. 'allowed' tells whether an object can be placed there.
 void take_closer(SurfaceHit &hit, bool &hit_allowed, bool allowed, const Math::Vec3 &p0,
-	const Math::Vec3 &point, const Math::vec3 &normal, const ObjectPtr &object)
+	const Math::Vec3 &point, const Math::vec3 &normal, const ObjectPtr &object, int surface)
 {
 	const double distance = Math::length(point - p0);
 	if (hit.found && distance >= hit.distance)
@@ -89,6 +69,7 @@ void take_closer(SurfaceHit &hit, bool &hit_allowed, bool allowed, const Math::V
 	hit.point = point;
 	hit.normal = normal;
 	hit.object = object;
+	hit.surface = surface;
 	hit_allowed = allowed;
 }
 
@@ -106,19 +87,20 @@ QWidget *findViewportWidget(QObject *watched)
 
 	for (QWidget *widget = static_cast<QWidget *>(watched); widget; widget = widget->parentWidget())
 	{
+		if (widget->objectName() == QLatin1String("ArtistRoadOverlay")) return nullptr;
 		if (isViewportWidget(widget))
 			return widget;
 	}
 	return nullptr;
 }
 
-namespace
-{
-
-const QWidget *scene_widget(const QWidget *viewport)
+const QWidget *viewportSceneWidget(const QWidget *viewport)
 {
 	return viewport->findChild<QWidget *>(QLatin1String(SCENE_WIDGET_NAME));
 }
+
+namespace
+{
 
 // Whether the viewport has the name the editor gives to the viewport of the widget.
 bool is_named_after(const ViewportWindowPtr &viewport, const QWidget *widget)
@@ -146,7 +128,7 @@ ViewportWindowPtr matchViewport(const QWidget *widget)
 	if (viewports.size() == 1)
 		return viewports[0];
 
-	const QWidget *scene = scene_widget(widget);
+	const QWidget *scene = viewportSceneWidget(widget);
 	const QPoint mouse = scene ? scene->mapFromGlobal(QCursor::pos()) : QPoint();
 	const auto difference_of = [&](const ViewportWindowPtr &viewport) {
 		if (!scene)
@@ -181,7 +163,7 @@ ViewportWindowPtr matchViewport(const QWidget *widget)
 
 QPointF viewportScenePosition(const QWidget *viewport, const QPointF &position)
 {
-	if (const QWidget *scene = scene_widget(viewport))
+	if (const QWidget *scene = viewportSceneWidget(viewport))
 		return scene->mapFromGlobal(viewport->mapToGlobal(position));
 	return position - QPointF(SCENE_INSET_LEFT, 0.0);
 }
@@ -288,7 +270,22 @@ bool viewportCameraView(Math::Vec3 &position, Math::vec3 &direction)
 
 int surfaceFilterType(const ObjectPtr &object)
 {
-	return surface_type_of(object);
+	switch (object->getType())
+	{
+		case Node::OBJECT_MESH_STATIC:       return SurfaceFilter::MESH_STATIC;
+		case Node::OBJECT_MESH_SKINNED:
+		case Node::OBJECT_MESH_SKINNED_LEGACY: return SurfaceFilter::MESH_SKINNED;
+		case Node::OBJECT_MESH_DYNAMIC:      return SurfaceFilter::MESH_DYNAMIC;
+		case Node::OBJECT_MESH_CLUSTER:
+		case Node::OBJECT_MESH_SPLINE_CLUSTER: return SurfaceFilter::MESH_CLUSTER;
+		case Node::OBJECT_MESH_CLUTTER:      return SurfaceFilter::MESH_CLUTTER;
+		case Node::OBJECT_LANDSCAPE_TERRAIN:
+		case Node::OBJECT_TERRAIN_GLOBAL:    return SurfaceFilter::TERRAIN;
+		case Node::OBJECT_WATER_GLOBAL:
+		case Node::OBJECT_WATER_MESH:        return SurfaceFilter::WATER;
+		case Node::OBJECT_CLOUD_LAYER:       return SurfaceFilter::CLOUDS;
+		default:                             return 0;
+	}
 }
 
 bool isSurfaceDrawn(const ObjectPtr &object, int surface, float distance, int viewport_mask)
@@ -415,7 +412,7 @@ SurfaceHit raycastSurface(const Math::Vec3 &p0, const Math::Vec3 &p1, const Surf
 
 	// A ray from a camera is about what that camera shows: what it does not draw (a level of
 	// detail for another distance, a mesh that only casts a shadow) is not there for it.
-	const PlayerPtr camera = camera_of_ray(p0, p1);
+	const PlayerPtr camera = filter.cluster_paint ? PlayerPtr() : camera_of_ray(p0, p1);
 	const int camera_mask = camera ? camera->getViewportMask() : 0;
 	const Math::Vec3 camera_position = camera ? camera->getWorldPosition() : Math::Vec3(p0);
 
@@ -427,7 +424,7 @@ SurfaceHit raycastSurface(const Math::Vec3 &p0, const Math::Vec3 &p1, const Surf
 	{
 		if (!object || !object->isEnabled() || isEditorInternal(object))
 			continue;
-		if (is_ignored(object, ignore))
+		if (filter.cluster_paint ? ignore.contains(object) : is_ignored(object, ignore))
 			continue;
 
 		const bool object_allowed = is_object_allowed(object, filter);
@@ -453,7 +450,7 @@ SurfaceHit raycastSurface(const Math::Vec3 &p0, const Math::Vec3 &p1, const Surf
 					: isSurfaceDrawn(object, surface, camera_distance, camera_mask)))
 				continue;
 			const bool allowed = object_allowed && (!filter.only_intersection
-				|| (object->getIntersection(surface) && object->getIntersectionMask(surface) != 0));
+				|| (object->getIntersection(surface) && (filter.cluster_paint || object->getIntersectionMask(surface) != 0)));
 			if (!allowed && filter.look_through)
 				continue;
 			// Only what is closer than the hit found so far: a shorter ray is tested
@@ -473,14 +470,14 @@ SurfaceHit raycastSurface(const Math::Vec3 &p0, const Math::Vec3 &p1, const Surf
 			const float normal_length2 = Math::length2(normal);
 			normal = std::isfinite(normal_length2) && normal_length2 > 1e-20f
 				? normal * (1.0f / std::sqrt(normal_length2)) : Math::vec3(0.0f, 0.0f, 1.0f);
-			take_closer(hit, hit_allowed, allowed, p0, point, normal, object);
+			take_closer(hit, hit_allowed, allowed, p0, point, normal, object, surface);
 		}
 	}
 
 	hit.allowed = hit.found && hit_allowed;
 
 	// The normal always looks back along the ray, to the side the ray came from.
-	if (hit.found && Math::dot(hit.normal, Math::vec3(p1 - p0)) > 0.0f)
+	if (!filter.cluster_paint && hit.found && Math::dot(hit.normal, Math::vec3(p1 - p0)) > 0.0f)
 		hit.normal = -hit.normal;
 
 	return hit;

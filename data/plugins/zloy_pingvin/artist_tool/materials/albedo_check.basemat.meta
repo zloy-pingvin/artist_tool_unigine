@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<asset version="2.22.0.0">
+	<guid>03cb6073fe06674e9ec22dc03ef2301e24d85360</guid>
+	<type>material</type>
+	<hash>4e26c09e5d522c6cb6023642dbdbb9580d114085392573251827225da1b97d81</hash>
+	<runtimes>
+		<runtime id="03cb6073fe06674e9ec22dc03ef2301e24d85360" name="albedo_check" link="0" type="5"/>
+	</runtimes>
+</asset>

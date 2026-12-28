@@ -1,4 +1,6 @@
 #include "UiGalleryPage.h"
+#include "UiHelpers.h"
+#include "ArtistStyle.h"
 
 #include <editor/UnigineSelection.h>
 #include <editor/UnigineSelector.h>
@@ -551,20 +553,8 @@ void UiGalleryPage::stop()
 
 QWidget *UiGalleryPage::add_section(const QString &title, const QString &hint)
 {
-	QToolButton *header = new QToolButton;
-	header->setText(title);
-	header->setCheckable(true);
-	header->setChecked(true);
-	header->setArrowType(Qt::DownArrow);
-	header->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-	header->setAutoRaise(true);
-	header->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-	QFont font = header->font();
-	font.setBold(true);
-	header->setFont(font);
-
-	QFrame *body = new QFrame;
-	body->setFrameShape(QFrame::StyledPanel);
+	auto *body = new QWidget;
+	auto *header = makeFramedSectionHeader(title, body);
 	QVBoxLayout *body_layout = new QVBoxLayout(body);
 
 	QLabel *hint_label = new QLabel(hint);
@@ -575,13 +565,7 @@ QWidget *UiGalleryPage::add_section(const QString &title, const QString &hint)
 	QWidget *content = new QWidget;
 	body_layout->addWidget(content);
 
-	connect(header, &QToolButton::toggled, body, [header, body](bool expanded) {
-		header->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
-		body->setVisible(expanded);
-	});
-
-	sections_layout_->addWidget(header);
-	sections_layout_->addWidget(body);
+	sections_layout_->addLayout(framedSectionLayout(header, body));
 	return content;
 }
 
@@ -707,12 +691,12 @@ void UiGalleryPage::build_buttons()
 	// Drop-down lists.
 	QHBoxLayout *combos = new QHBoxLayout;
 	combos->addWidget(new QLabel(str("Up axis")));
-	QComboBox *axis = new QComboBox;
+	QComboBox *axis = new ArtistStyle::Picker;
 	axis->addItems({str("Z (world up)"), str("Surface normal"), str("Camera")});
 	combos->addWidget(axis, 1);
 	combos->addSpacing(8);
 	combos->addWidget(new QLabel(str("Layer")));
-	QComboBox *layer = new QComboBox;
+	QComboBox *layer = new ArtistStyle::Picker;
 	layer->addItem(make_icon(IconShape::Circle, QColor(100, 180, 100)), str("Vegetation"));
 	layer->addItem(make_icon(IconShape::Circle, QColor(150, 130, 110)), str("Rocks"));
 	layer->addItem(make_icon(IconShape::Circle, QColor(95, 145, 215)), str("Water"));
@@ -819,10 +803,8 @@ void UiGalleryPage::build_numbers()
 	// A dial for angles.
 	grid->addWidget(new QLabel(str("Angle")), row, 0);
 	QHBoxLayout *dial_row = new QHBoxLayout;
-	QDial *dial = new QDial;
-	dial->setRange(0, 359);
+	QDial *dial = makeAngleDial(0, 359, 0);
 	dial->setWrapping(true);
-	dial->setNotchesVisible(true);
 	dial->setFixedSize(56, 56);
 	dial->setToolTip(loc_.tip(
 		"A dial: turn it with the mouse or the wheel, goes round past 359.",
@@ -1244,7 +1226,7 @@ void UiGalleryPage::build_layouts()
 		pages->addWidget(page);
 	};
 
-	QComboBox *quality = new QComboBox;
+	QComboBox *quality = new ArtistStyle::Picker;
 	quality->addItems({str("Low"), str("Medium"), str("High")});
 	add_page("General", new QLineEdit(str("My tool")), "Name", quality, "Quality");
 

@@ -106,8 +106,6 @@ private:
 	QToolButton *remove_curve_button_{nullptr};
 	QToolButton *remove_path_button_{nullptr};
 	// The parent of the new paths.
-	QLabel *parent_label_{nullptr};
-	QToolButton *parent_clear_button_{nullptr};
 	QPushButton *add_points_button_{nullptr};
 	QToolButton *smooth_button_{nullptr};
 	QToolButton *corner_button_{nullptr};
@@ -122,7 +120,7 @@ private:
 	QCheckBox *skew_{nullptr};
 	QCheckBox *snap_to_ground_{nullptr};
 	// The row under Snap To Ground, shown only while it is on.
-	QLabel *ground_offset_label_{nullptr};
+	QWidget *ground_offset_label_{nullptr};
 	QDoubleSpinBox *ground_offset_{nullptr};
 	QToolButton *ground_offset_reset_{nullptr};
 	QPushButton *refresh_ground_{nullptr};

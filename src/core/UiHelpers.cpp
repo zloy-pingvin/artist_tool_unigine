@@ -1,24 +1,29 @@
 #include "UiHelpers.h"
+#ifdef ARTIST_TOOL_DEV_PAGES
+#include "Regression.h"
+#endif
+#include "ArtistStyle.h"
+#include "Localization.h"
 
 #include <UnigineEngine.h>
 #include <UnigineFileSystem.h>
 #include <UnigineImage.h>
 
 #include <QAbstractSpinBox>
-#include <QChildEvent>
-#include <QStyle>
 #include <QFrame>
-#include <QAbstractScrollArea>
+#include <QScrollArea>
+#include <QVBoxLayout>
 #include <QApplication>
 #include <QDialog>
 #include <QLineEdit>
+#include <QLabel>
+#include <QTimer>
 #include <QPlainTextEdit>
 #include <QTextEdit>
 #include <QButtonGroup>
 #include <QCryptographicHash>
 #include <QDial>
 #include <QDir>
-#include <QGroupBox>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
@@ -142,7 +147,7 @@ private:
 namespace
 {
 
-// A dial with longer marks at the main angles.
+// Draw both sets of marks after the native disk. The editor can override QDial's palette.
 class AngleDial final : public QDial
 {
 public:
@@ -151,31 +156,49 @@ public:
 	{
 	}
 
+	// Wheel hardware may report fractions of a step. Keep the remainder
+	// on this dial, including when a turn changes direction.
+	void turn(int delta)
+	{
+		wheel_delta_ += delta;
+		const int steps = wheel_delta_ / 120;
+		wheel_delta_ %= 120;
+		if (!steps) return;
+		int value = this->value() + steps * singleStep();
+		const int range = maximum() - minimum();
+		if (wrapping() && range > 0)
+		{
+			while (value > maximum()) value -= range;
+			while (value < minimum()) value += range;
+		}
+		setValue(qBound(minimum(), value, maximum()));
+	}
+
 protected:
 	void paintEvent(QPaintEvent *event) override
 	{
 		QDial::paintEvent(event);
-		if (major_step_ <= 0 || maximum() <= minimum())
+		const int range = maximum() - minimum();
+		if (range <= 0)
 			return;
 
 		QPainter painter(this);
 		painter.setRenderHint(QPainter::Antialiasing);
-		painter.setPen(QPen(iconColor(), 1.0));
-
-		const qreal pi = 3.14159265358979323846;
+		painter.translate(width() / 2.0, height() / 2.0);
 		const qreal radius = qMin(width(), height()) / 2.0;
-		const QPointF center(width() / 2.0, height() / 2.0);
-		const qreal range = qreal(maximum() - minimum());
-		for (int value = minimum(); value <= maximum(); ++value)
+		const qreal sweep = wrapping() ? 360.0 : 300.0;
+		const QPen minor(isEnabled() ? ArtistStyle::dialTick : ArtistStyle::disabledDialTick, 1.2);
+		const QPen major(isEnabled() ? iconColor() : ArtistStyle::disabledDialTick, 1.4);
+		// Start at the lower end of the scale. On a wrapping dial the two ends coincide.
+		painter.rotate(-sweep / 2);
+		const int step = qMax(1, pageStep());
+		for (int offset = 0; offset < range || (!wrapping() && offset == range); offset += step)
 		{
-			if (value % major_step_ != 0)
-				continue;
-			// Where QDial puts the value: a whole circle with the minimum at the bottom
-			// when it wraps, else 300 degrees with the gap at the bottom.
-			const qreal along = qreal(value - minimum()) / range;
-			const qreal angle = wrapping() ? pi * 1.5 - along * 2.0 * pi : (pi * 8.0 - along * 10.0 * pi) / 6.0;
-			const QPointF direction(std::cos(angle), -std::sin(angle));
-			painter.drawLine(center + direction * (radius - 8.0), center + direction * (radius - 1.0));
+			const bool main = major_step_ > 0 && (minimum() + offset) % major_step_ == 0;
+			painter.setOpacity(main ? 1.0 : 0.5);
+			painter.setPen(main ? major : minor);
+			painter.drawLine(QPointF(0, -radius + 1), QPointF(0, -radius * (main ? 0.74 : 0.83)));
+			painter.rotate(sweep * step / range);
 		}
 	}
 
@@ -183,22 +206,7 @@ protected:
 	// the dial wraps.
 	void wheelEvent(QWheelEvent *event) override
 	{
-		wheel_delta_ += event->angleDelta().y();
-		const int steps = wheel_delta_ / 120;
-		wheel_delta_ -= steps * 120;
-		if (steps != 0)
-		{
-			int value = this->value() + steps * singleStep();
-			const int range = maximum() - minimum();
-			if (wrapping() && range > 0)
-			{
-				while (value > maximum())
-					value -= range;
-				while (value < minimum())
-					value += range;
-			}
-			setValue(qBound(minimum(), value, maximum()));
-		}
+		turn(event->angleDelta().y());
 		event->accept();
 	}
 
@@ -215,12 +223,12 @@ QDial *makeAngleDial(int minimum, int maximum, int major_step, int snap)
 	dial->setRange(minimum, maximum);
 	dial->setSingleStep(1);
 	dial->setPageStep(15);
-	dial->setNotchesVisible(true);
-	dial->setNotchTarget(12.0);
+	if (major_step <= 0 || snap <= 0)
+		return dial;
 
 	// Turned with the mouse, it sticks to the main angles.
 	QObject::connect(dial, &QDial::valueChanged, dial, [dial, major_step, snap](int value) {
-		if (!dial->isSliderDown() || major_step <= 0)
+		if (!dial->isSliderDown())
 			return;
 		const int nearest = int(std::lround(double(value) / major_step)) * major_step;
 		if (nearest != value && std::abs(nearest - value) <= snap && nearest >= dial->minimum() && nearest <= dial->maximum())
@@ -229,9 +237,111 @@ QDial *makeAngleDial(int minimum, int maximum, int major_step, int snap)
 	return dial;
 }
 
+#ifdef ARTIST_TOOL_DEV_PAGES
+void Regression::dialTest()
+{
+	check("APP-09","Дробные шаги 4 × 30 и −240 дали −1° на обоих типах шкал. Проверены границы и отрисовка. Доставка событий фокуса не проверялась.",[]{
+		QImage plain;
+		for(int major:{0,45}){
+			QScopedPointer<AngleDial> dial(static_cast<AngleDial *>(makeAngleDial(-180,180,major)));
+			dial->setFixedSize(56,56);dial->setWrapping(true);dial->setValue(0);
+			for(int i=1;i<=4;++i){dial->turn(30);AT_REQUIRE(dial->value()==i/4);}
+			dial->turn(-240);AT_REQUIRE(dial->value()==-1);
+			dial->setValue(180);dial->turn(120);AT_REQUIRE(dial->value()==-179);
+			dial->turn(-240);AT_REQUIRE(dial->value()==179);
+			QImage image(dial->size(),QImage::Format_ARGB32_Premultiplied);
+			image.fill(Qt::transparent);dial->render(&image);
+			if(!major)plain=image;else AT_REQUIRE(plain!=image);
+		}
+	},false);
+}
+#endif
+
 void enableSpinBoxDrag(QAbstractSpinBox *box)
 {
 	box->installEventFilter(new SpinBoxDrag(box));
+}
+
+void keepFieldWidth(QWidget *field, int width)
+{
+	constexpr char key[] = "artist_tool_fixed_width";
+	if (width > 0) field->setProperty(key, width);
+	else width = field->property(key).toInt();
+	if (width > 0 && (field->minimumWidth() != width || field->maximumWidth() != width))
+		field->setFixedWidth(width);
+}
+
+bool filterFieldEvent(QObject *watched, QEvent *event)
+{
+	switch (event->type())
+	{
+		case QEvent::Wheel:
+			if (auto *field = qobject_cast<QWidget *>(watched); field && !field->hasFocus())
+			{
+				event->ignore();
+				return true;
+			}
+			break;
+		case QEvent::StyleChange:
+		case QEvent::Polish:
+			if (auto *field = qobject_cast<QWidget *>(watched)) keepFieldWidth(field);
+			break;
+		case QEvent::FocusIn:
+			if (auto *box = qobject_cast<QAbstractSpinBox *>(watched))
+				QTimer::singleShot(0, box, &QAbstractSpinBox::selectAll);
+			break;
+		default: break;
+	}
+	return false;
+}
+
+QHBoxLayout *makeUvRotation(QDial *&dial, QObject *page, int default_angle,
+	const QString &tooltip, const QString &reset_tooltip)
+{
+	dial = makeAngleDial(-180, 180);
+	dial->setWrapping(true);
+	dial->setFixedSize(56, 56);
+	dial->setToolTip(tooltip);
+	dial->setFocusPolicy(Qt::StrongFocus);
+	dial->installEventFilter(page);
+	auto *title = new QLabel(uiText("UV Rotation", "Поворот UV"));
+	auto *value = new QLabel;
+	title->setToolTip(tooltip);
+	value->setToolTip(tooltip);
+	// A snapped angle can emit valueChanged twice. Read the resulting value.
+	const auto refresh = [dial, value]() {
+		value->setText(QString::fromUtf8("%1°").arg(dial->value()));
+	};
+	refresh();
+	QObject::connect(dial, &QDial::valueChanged, value, refresh);
+	auto *info = new QVBoxLayout;
+	info->setSpacing(1);
+	info->addStretch(1);
+	info->addWidget(title);
+	info->addWidget(value);
+	info->addStretch(1);
+	auto *row = new QHBoxLayout;
+	row->setSpacing(6);
+	row->addWidget(dial, 0, Qt::AlignVCenter);
+	row->addLayout(info);
+	row->addWidget(makeResetButton(reset_tooltip, dial, [dial, default_angle]() {
+		dial->setValue(default_angle);
+	}), 0, Qt::AlignVCenter);
+	return row;
+}
+
+QVBoxLayout *makeScrollablePage(QWidget *page)
+{
+	auto *outer = new QVBoxLayout(page);
+	outer->setContentsMargins(0, 0, 0, 0);
+	auto *scroll = new QScrollArea;
+	scroll->setFrameShape(QFrame::NoFrame);
+	scroll->setWidgetResizable(true);
+	outer->addWidget(scroll);
+	auto *content = new QWidget;
+	auto *layout = new QVBoxLayout(content);
+	scroll->setWidget(content);
+	return layout;
 }
 
 QString pluginIconsDir()
@@ -484,6 +594,27 @@ QIcon makeToggleIcon(const QString &path)
 	return icon;
 }
 
+void addCurvePointButtons(QHBoxLayout *row, const QString &tooltip,
+	QToolButton *&smooth, QToolButton *&corner, QToolButton *&subdivide)
+{
+	auto make = [&](const QString &text, const char *icon, bool checkable) {
+		auto *button = new QToolButton;
+		button->setText(text);
+		button->setIcon(QIcon(QString::fromUtf8(icon)));
+		button->setIconSize(QSize(16, 16));
+		button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+		button->setFocusPolicy(Qt::NoFocus);
+		button->setCheckable(checkable);
+		if (checkable) button->setToolTip(tooltip);
+		row->addWidget(button);
+		return button;
+	};
+	smooth = make(uiText("Smooth", "Плавная"), ":/images/icon_stroke_default.png", true);
+	corner = make(uiText("Corner", "Угол"), ":/images/icon_curvature.png", true);
+	subdivide = make(uiText("Subdivide", "Разделить"), ":/sandworm/images/icon_point.png", false);
+	row->addStretch(1);
+}
+
 QToolButton *makeResetButton(const QString &tooltip, QObject *context, const std::function<void()> &reset)
 {
 	QToolButton *button = new QToolButton;
@@ -500,11 +631,11 @@ QToolButton *makeResetButton(const QString &tooltip, QObject *context, const std
 QString toggleButtonStyle(const QString &color, const QString &off_text_color, int min_width)
 {
 	return QString::fromUtf8(
-		"QToolButton { color: %2; font-weight: bold; background-color: #3b3e43;"
-		" border: 1px solid #5a5d63; border-radius: 3px; padding: 3px 0px; min-width: %3px; }"
-		"QToolButton:hover { background-color: #4b4e54; }"
+		"QToolButton { color: %2; font-weight: bold; background-color: #393d42;"
+		" border: 1px solid #555b63; border-radius: 4px; padding: 3px 0px; min-width: %3px; }"
+		"QToolButton:hover { background-color: #505861; }"
 		"QToolButton:checked { color: #1c1c1c; background-color: %1; border-color: %1; }"
-		"QToolButton:disabled { color: #7a7a7a; }")
+		"QToolButton:disabled { color: #8e959c; }")
 		.arg(color, off_text_color).arg(min_width);
 }
 
@@ -518,33 +649,6 @@ QString choiceButtonStyle()
 		"QToolButton:checked { color: white; background-color: #2f6fd6; border-color: #2f6fd6; }"
 		"QToolButton:disabled { color: #7a7a7a; }");
 }
-
-QString primaryButtonStyle()
-{
-	return QString::fromUtf8(
-		"QPushButton { background-color: #2f6fd6; color: white; border: none; border-radius: 3px;"
-		" font-weight: bold; padding: 5px; }"
-		"QPushButton:hover { background-color: #3d7fe8; }"
-		"QPushButton:checked { background-color: #e08a2a; }"
-		"QPushButton:checked:hover { background-color: #f09c3e; }"
-		"QPushButton:disabled { background-color: #4a4a4a; color: #8c8c8c; }");
-}
-
-namespace
-{
-
-QString filled_button_style(const char *color, const char *hover, const char *pressed)
-{
-	return QString::fromUtf8(
-		"QPushButton { background-color: %1; color: white; border: none; border-radius: 3px;"
-		" font-weight: bold; padding: 5px; }"
-		"QPushButton:hover { background-color: %2; }"
-		"QPushButton:pressed { background-color: %3; }"
-		"QPushButton:disabled { background-color: #4a4a4a; color: #8c8c8c; }")
-		.arg(QString::fromUtf8(color), QString::fromUtf8(hover), QString::fromUtf8(pressed));
-}
-
-} // namespace
 
 namespace
 {
@@ -570,117 +674,6 @@ void releaseVisualizer()
 	visualizer_turned_on = false;
 }
 
-QString goButtonStyle()
-{
-	return filled_button_style("#3f9a4a", "#4bad57", "#358540");
-}
-
-QString attentionButtonStyle()
-{
-	return filled_button_style("#2f6fd6", "#3d7fe8", "#285fb8");
-}
-
-QString handWorkButtonStyle()
-{
-	return filled_button_style("#c56a1c", "#d87b2a", "#a95a15");
-}
-
-namespace
-{
-
-const char TINTED_FRAME_NAME[] = "artist_tool_tinted_frame";
-// The plain containers of the rows inside a tinted frame.
-const char CLEAR_CONTAINER_NAME[] = "artist_tool_clear";
-
-// A widget that only holds others (a row, a cell): a QWidget or a QFrame itself, not the
-// viewport of a list or a text field (they keep their background).
-bool is_plain_container(const QWidget *widget)
-{
-	const QMetaObject *type = widget->metaObject();
-	return (type == &QWidget::staticMetaObject || type == &QFrame::staticMetaObject)
-		&& !qobject_cast<const QAbstractScrollArea *>(widget->parentWidget());
-}
-
-// Names the plain containers inside a tinted frame, also the ones added to it later (the
-// rows of a list made anew): the style sheet of the frame makes them see-through.
-class ContainerNamer final : public QObject
-{
-public:
-	using QObject::QObject;
-
-	void watch(QWidget *widget)
-	{
-		widget->installEventFilter(this);
-		if (widget->objectName().isEmpty() && is_plain_container(widget))
-			widget->setObjectName(QString::fromUtf8(CLEAR_CONTAINER_NAME));
-	}
-
-protected:
-	bool eventFilter(QObject *watched, QEvent *event) override
-	{
-		// After it is made and polished: its class is known then. Polished with the old
-		// name, it is polished again.
-		// The widgets inside it were polished before it, unwatched: they are named too.
-		if (event->type() == QEvent::ChildPolished)
-		{
-			if (QWidget *child = qobject_cast<QWidget *>(static_cast<QChildEvent *>(event)->child()))
-			{
-				adopt(child);
-				for (QWidget *inner : child->findChildren<QWidget *>())
-					adopt(inner);
-			}
-		}
-		return QObject::eventFilter(watched, event);
-	}
-
-private:
-	void adopt(QWidget *widget)
-	{
-		const bool rename = widget->objectName().isEmpty() && is_plain_container(widget);
-		watch(widget);
-		if (rename)
-		{
-			widget->style()->unpolish(widget);
-			widget->style()->polish(widget);
-			widget->update();
-		}
-	}
-};
-
-} // namespace
-
-void makeTintedFrame(QWidget *frame)
-{
-	// The style of the editor gives every widget the gray of the panel (a palette is
-	// overridden by it), so the frame gets its gray by a style sheet. What inside it would
-	// paint the panel gray over it - the containers of the rows, labels, check and radio
-	// buttons, dials - is see-through. A frame inside it keeps the panel gray (the user
-	// wants it so), as do fields, lists and buttons.
-	frame->setObjectName(QString::fromUtf8(TINTED_FRAME_NAME));
-	ContainerNamer *namer = new ContainerNamer(frame);
-	for (QWidget *widget : frame->findChildren<QWidget *>())
-		namer->watch(widget);
-	namer->watch(frame);
-
-	QStringList inside;
-	for (const char *type : {"#artist_tool_clear", "QLabel", "QCheckBox", "QRadioButton", "QDial"})
-		inside << QString::fromUtf8("#%1 %2").arg(QString::fromUtf8(TINTED_FRAME_NAME), QString::fromUtf8(type));
-	frame->setStyleSheet(QString::fromUtf8("#%1 { background-color: rgba(0, 0, 0, 28); } %2 { background-color: transparent; }")
-		.arg(QString::fromUtf8(TINTED_FRAME_NAME), inside.join(QString::fromUtf8(", "))));
-}
-
-void tintPageFrames(QWidget *page)
-{
-	for (QGroupBox *box : page->findChildren<QGroupBox *>())
-	{
-		bool nested = false;
-		for (QWidget *parent = box->parentWidget(); parent && parent != page; parent = parent->parentWidget())
-			nested = nested || qobject_cast<QGroupBox *>(parent);
-		if (!nested)
-			makeTintedFrame(box);
-	}
-}
-
 QButtonGroup *makeAxisButtons(QHBoxLayout *layout, QObject *parent, const QString &tooltip)
 {
 	QButtonGroup *group = new QButtonGroup(parent);
@@ -703,15 +696,28 @@ QButtonGroup *makeAxisButtons(QHBoxLayout *layout, QObject *parent, const QStrin
 	return group;
 }
 
-QToolButton *makeSectionHeader(const QString &title, QWidget *body)
+QVBoxLayout *framedSectionLayout(QToolButton *header, QWidget *body)
 {
+	auto *layout = new QVBoxLayout;
+	layout->setSpacing(0);
+	layout->addWidget(header);
+	layout->addWidget(body);
+	return layout;
+}
+
+QToolButton *makeFramedSectionHeader(const QString &title, QWidget *body)
+{
+	body->setAttribute(Qt::WA_StyledBackground);
+	body->setObjectName("artistSectionBody");
+	body->setContentsMargins(5, 4, 5, 4);
+
 	QToolButton *header = new QToolButton;
+	header->setObjectName("artistSectionHeader");
 	header->setText(title);
 	header->setCheckable(true);
 	header->setChecked(true);
 	header->setArrowType(Qt::DownArrow);
 	header->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-	header->setAutoRaise(true);
 	header->setFocusPolicy(Qt::NoFocus);
 	header->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 	QFont font = header->font();

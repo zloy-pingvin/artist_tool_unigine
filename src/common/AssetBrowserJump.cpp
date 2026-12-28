@@ -23,6 +23,7 @@ namespace
 
 // The names the editor gives to its widgets.
 const char BROWSE_DIALOG_NAME[] = "as::BrowseDialog";
+const char SAVE_DIALOG_NAME[] = "as::SaveDialog";
 const char BROWSER_CLASS[] = "as::Browser";
 const char ASSET_BROWSER_NAME_PREFIX[] = "assets_w";
 const char NAVIGATION_BAR_CLASS[] = "as::NavigationBar";
@@ -31,6 +32,12 @@ const char ASSET_LIST_NAME[] = "ListView";
 const char OPEN_FOLDER_SLOT[] = "navbar_selection_changed";
 
 const char BUTTON_NAME[] = "artist_tool_jump_to_asset_browser";
+
+bool is_asset_dialog(const QObject *object)
+{
+	const auto name = object->objectName();
+	return name == QLatin1String(BROWSE_DIALOG_NAME) || name == QLatin1String(SAVE_DIALOG_NAME);
+}
 
 bool is_class(const QObject *object, const char *name)
 {
@@ -101,7 +108,9 @@ const QAbstractItemModel *asset_model(const QWidget *browser)
 	return model;
 }
 
-QModelIndex find_folder(const QAbstractItemModel *model, const QStringList &names)
+} // namespace
+
+QModelIndex AssetBrowserJump::find_folder(const QAbstractItemModel *model, const QStringList &names)
 {
 	// The bar has no button for the root item of the model.
 	QModelIndex folder = model->index(0, 0);
@@ -121,12 +130,12 @@ QModelIndex find_folder(const QAbstractItemModel *model, const QStringList &name
 	return folder;
 }
 
-} // namespace
-
 AssetBrowserJump::AssetBrowserJump(QObject *parent)
 	: QObject(parent)
 {
+	beginProjectGroup(settings_, "asset_navigation", {});
 	connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *now) {
+		if (!enabled_) return;
 		for (QWidget *widget = now; widget; widget = widget->parentWidget())
 		{
 			if (is_asset_browser(widget))
@@ -136,18 +145,37 @@ AssetBrowserJump::AssetBrowserJump(QObject *parent)
 			}
 		}
 	});
-	qApp->installEventFilter(this);
+	setEnabled(settings_.value("select_dialog_folder", true).toBool());
+}
+
+void AssetBrowserJump::setEnabled(bool enabled)
+{
+	if (enabled_ == enabled) return;
+	enabled_ = enabled;
+	settings_.setValue("select_dialog_folder", enabled);
+	if (enabled)
+	{
+		qApp->installEventFilter(this);
+		for (QWidget *widget : QApplication::allWidgets())
+			if (widget->isVisible() && is_asset_dialog(widget))
+				add_button(widget);
+	}
+	else
+	{
+		qApp->removeEventFilter(this);
+		emit removeButtons();
+	}
 }
 
 AssetBrowserJump::~AssetBrowserJump()
 {
 	qApp->removeEventFilter(this);
+	emit removeButtons();
 }
 
 bool AssetBrowserJump::eventFilter(QObject *watched, QEvent *event)
 {
-	if (event->type() == QEvent::Show && watched->isWidgetType()
-		&& watched->objectName() == QLatin1String(BROWSE_DIALOG_NAME))
+	if (event->type() == QEvent::Show && watched->isWidgetType() && is_asset_dialog(watched))
 		add_button(static_cast<QWidget *>(watched));
 	return false;
 }
@@ -170,7 +198,7 @@ void AssetBrowserJump::add_button(QWidget *dialog)
 	QBoxLayout *layout = bar ? qobject_cast<QBoxLayout *>(bar->layout()) : nullptr;
 	if (!layout)
 	{
-		Unigine::Log::warning("artist_tool: the navigation bar of the select dialog is not found\n");
+		Unigine::Log::warning("artist_tool: the navigation bar of the asset dialog is not found\n");
 		return;
 	}
 
@@ -189,6 +217,7 @@ void AssetBrowserJump::add_button(QWidget *dialog)
 	button->setToolTip(Localization().tip("Open here the folder that is open in the Asset Browser.",
 		"Открыть здесь папку, открытую в Asset Browser."));
 	layout->addWidget(button);
+	connect(this, &AssetBrowserJump::removeButtons, button, [button] { delete button; });
 	connect(button, &QToolButton::clicked, this, [this, browser]() { jump(browser); });
 }
 

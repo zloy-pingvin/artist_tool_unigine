@@ -31,12 +31,6 @@ QString extension_of(const char *path)
 	return QFileInfo(QString::fromUtf8(path)).suffix().toLower();
 }
 
-// Extension of the file behind a GUID: "node", "mesh", ...
-QString extension_of(const UGUID &guid)
-{
-	return extensionOf(guid);
-}
-
 QString runtime_name(const UGUID &guid)
 {
 	const String alias = AssetManager::getRuntimeAlias(guid);
@@ -78,7 +72,7 @@ bool resolveAsset(const String &asset_path, PlaceableAsset &asset)
 	const Vector<UGUID> runtimes = AssetManager::getRuntimeGUIDs(asset_path);
 	for (const UGUID &runtime : runtimes)
 	{
-		if (extension_of(runtime) != QLatin1String("node"))
+		if (extensionOf(runtime) != QLatin1String("node"))
 			continue;
 		asset.kind = PlaceableAsset::KIND_MODEL;
 		asset.path = FileSystem::guidToPath(runtime);
@@ -86,7 +80,7 @@ bool resolveAsset(const String &asset_path, PlaceableAsset &asset)
 	}
 	for (const UGUID &runtime : runtimes)
 	{
-		if (extension_of(runtime) != QLatin1String("mesh"))
+		if (extensionOf(runtime) != QLatin1String("mesh"))
 			continue;
 		asset.kind = PlaceableAsset::KIND_MESH;
 		asset.path = FileSystem::guidToPath(runtime);
@@ -110,7 +104,7 @@ bool resolveSelection(const Vector<UGUID> &guids, PlaceableAsset &asset)
 	{
 		for (const UGUID &guid : guids)
 		{
-			if (extension_of(guid) != QLatin1String(wanted))
+			if (extensionOf(guid) != QLatin1String(wanted))
 				continue;
 			asset.kind = strcmp(wanted, "node") == 0 ? PlaceableAsset::KIND_MODEL : PlaceableAsset::KIND_MESH;
 			asset.path = FileSystem::guidToPath(guid);

@@ -70,6 +70,9 @@ struct Result
 	bool success = false;
 	bool cancelled = false;
 	Unigine::String error;
+	// A valid GPU capture can still fall back to CPU sampling per texel.
+	long long surfaceSamples = 0;
+	long long gpuSamples = 0;
 
 	// virtual (data-relative) paths of the saved textures; empty if not baked
 	Unigine::String albedoPath;
@@ -107,8 +110,9 @@ struct BakeGroup
 // Note: bake() only writes the texture files. Import them as assets, then call
 // assignMaterial() — a material referencing a not-yet-imported texture binds
 // the raw file, bypassing the import pipeline (normal maps render broken).
-Result bake(const std::vector<BakeGroup> &groups,
-	const Settings &settings, const ProgressFn &progress);
+using ConfirmOverwrite = std::function<bool(const std::vector<Unigine::String> &)>;
+Result bake(const std::vector<BakeGroup> &groups, const Settings &settings,
+	const ProgressFn &progress, const ConfirmOverwrite &confirm);
 
 // Bakes into <name>_baked.mat: made on the first bake as a child of the material the
 // low-poly has (no other material file is changed), used again afterwards. Assigns the
@@ -156,13 +160,8 @@ Unigine::String suggestBaseName(const Unigine::Ptr<Unigine::ObjectMeshStatic> &h
 
 // Creates (or reuses) a black paintable skew-mask texture "<lowmesh>_skew.png"
 // next to the low-poly mesh asset. Returns the virtual asset path, or an empty
-// string with 'error' filled. Import the asset, then call assignSkewMask().
+// string with an error. Import the asset before assigning it.
 Unigine::String createSkewMask(const Unigine::Ptr<Unigine::ObjectMeshStatic> &low,
 	int size, Unigine::String &error);
-
-// Assigns the mask to the surface custom texture slot of every low-poly
-// surface (the slot the editor's Texture Editor paints). The asset must
-// already be imported.
-void assignSkewMask(const Unigine::Ptr<Unigine::ObjectMeshStatic> &low, const char *virtualPath);
 
 } // namespace BakeCore

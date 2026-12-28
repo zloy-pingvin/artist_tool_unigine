@@ -1,11 +1,13 @@
 #include "WireBuilderPage.h"
+#include "ArtistStyle.h"
+#include "ShapeDiagram.h"
+#include "CurveParent.h"
 #include "AssetField.h"
 #include "PlaceableAsset.h"
 #include "SurfaceFilterButton.h"
 #include "UiHelpers.h"
 
 #include <editor/UnigineSelection.h>
-#include <editor/UnigineSelector.h>
 
 #include <UnigineEngine.h>
 
@@ -20,7 +22,6 @@
 #include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFileDialog>
-#include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -29,7 +30,6 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
-#include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -37,6 +37,7 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -55,34 +56,24 @@ const char SETTINGS_GROUP[] = "wire_builder";
 const int BUTTON_HEIGHT = 28;
 const QSize BUTTON_ICON_SIZE(16, 16);
 const int MAX_VISIBLE_LINES = 4;
+const int POLE_OFFSET_WIDTH = 58;
 // A line of more triangles than this asks before it is generated.
 const int TRIANGLES_WARNING_COUNT = 300000;
-
-QIcon editor_icon(const char *path)
-{
-	return QIcon(QString::fromUtf8(path));
-}
 
 QString line_item_text(const WireLineInfo &line)
 {
 	return uiText("%1  -  %2 poles, %3 pieces", "%1  -  столбов: %2, кусков: %3").arg(line.name).arg(line.poles).arg(line.pieces);
 }
 
-QString small_button_style()
-{
-	return toggleButtonStyle(QString::fromUtf8("#d6d6d6"), QString::fromUtf8("#e4e4e4"), 0)
-		+ QString::fromUtf8("QToolButton { padding: 3px 6px; } QToolButton:pressed { background-color: #5c6066; }");
-}
-
 QToolButton *make_small_button(const QString &text, const char *icon, const QString &tooltip)
 {
 	QToolButton *button = new QToolButton;
 	button->setText(text);
-	button->setIcon(editor_icon(icon));
+	button->setIcon(QIcon(QString::fromUtf8(icon)));
 	button->setIconSize(BUTTON_ICON_SIZE);
 	button->setToolButtonStyle(text.isEmpty() ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
 	button->setFocusPolicy(Qt::NoFocus);
-	button->setStyleSheet(small_button_style());
+	button->setMinimumHeight(BUTTON_HEIGHT);
 	button->setToolTip(tooltip);
 	return button;
 }
@@ -94,15 +85,7 @@ WireBuilderPage::WireBuilderPage(QWidget *parent)
 {
 	builder_ = new WireBuilder(this);
 
-	QVBoxLayout *page_layout = new QVBoxLayout(this);
-	page_layout->setContentsMargins(0, 0, 0, 0);
-	QScrollArea *scroll = new QScrollArea;
-	scroll->setFrameShape(QFrame::NoFrame);
-	scroll->setWidgetResizable(true);
-	page_layout->addWidget(scroll);
-	QWidget *content = new QWidget;
-	scroll->setWidget(content);
-	QVBoxLayout *layout = new QVBoxLayout(content);
+	QVBoxLayout *layout = makeScrollablePage(this);
 
 	QLabel *description = new QLabel(uiText(
 		"Strings poles with wires that hang as real ones do under their weight: power lines, "
@@ -136,7 +119,7 @@ WireBuilderPage::WireBuilderPage(QWidget *parent)
 	QLabel *view_label = new QLabel(uiText("In the viewport", "Во вьюпорте"));
 	view_label->setToolTip(view_tooltip);
 	view_row->addWidget(view_label);
-	view_ = new QComboBox;
+	view_ = new ArtistStyle::Picker;
 	view_->addItem(uiText("Segments", "Сегменты"), int(WIRE_VIEW_SEGMENTS));
 	view_->addItem(uiText("Nothing", "Ничего"), int(WIRE_VIEW_NONE));
 	view_->setToolTip(view_tooltip);
@@ -157,20 +140,20 @@ WireBuilderPage::WireBuilderPage(QWidget *parent)
 
 	generate_button_ = new QPushButton(uiText("Generate", "Сгенерировать"));
 	generate_button_->setMinimumHeight(30);
-	generate_button_->setIcon(editor_icon(":/images/tools/icon_drop_to_ground.png"));
+	generate_button_->setIcon(QIcon(QString::fromUtf8(":/images/tools/icon_drop_to_ground.png")));
 	generate_button_->setIconSize(BUTTON_ICON_SIZE);
-	generate_button_->setStyleSheet(goButtonStyle());
+	generate_button_->setProperty("artistAction", "primary");
 	generate_button_->setToolTip(loc_.tip(
 		"Make the wires as they are shown in the viewport and save them to the folder of the "
 		"line. The pieces that are in \"mesh\" of the line stay and only get the new geometry - "
 		"a material given to them by hand is kept.\n"
 		"The line keeps its file names: generating it again overwrites them.\n"
-		"Can be undone with Ctrl+Z (the files stay as they were written).",
+		"Ctrl+Z restores overwritten meshes. Newly created files stay on disk.",
 		"Сделать провода такими, как они показаны во вьюпорте, и сохранить в папку линии. "
 		"Куски, что уже лежат в «mesh» линии, остаются и получают только новую геометрию - "
 		"материал, назначенный им вручную, сохраняется.\n"
 		"Имена файлов у линии постоянные: повторная генерация их перезаписывает.\n"
-		"Отменяется через Ctrl+Z (файлы при этом остаются как записаны)."));
+		"Ctrl+Z восстанавливает перезаписанные меши. Новые файлы остаются на диске."));
 	layout->addWidget(generate_button_);
 	connect(generate_button_, &QPushButton::clicked, this, [this]() { generate(); });
 
@@ -179,16 +162,16 @@ WireBuilderPage::WireBuilderPage(QWidget *parent)
 	layout->addWidget(status_label_);
 
 	QLabel *hotkeys = new QLabel(loc_.hotkeys(
-		"LMB On The Ground - Add A Point (and a pole) To The End Of The Line (while Add Points is on)\n"
-		"Ctrl + LMB On The Ground - Add A Corner Point (while Add Points is on)\n"
+		"LMB On The Ground - Add A Corner Point (and a pole) To The End Of The Line (while Add Points is on)\n"
+		"Ctrl + LMB On The Ground - Add A Smooth Point (while Add Points is on)\n"
 		"LMB On A Point - Select It; Ctrl / Shift + LMB - Add It To The Selection\n"
 		"LMB (Hold) On A Point + Mouse Move - Move It, Its Pole Follows\n"
 		"Delete - Remove The Selected Point\n"
 		"LMB On A Pole - Add It To The End Of The Line (Connect Poles, while Add Poles is on)\n"
 		"Esc - Stop Adding (a new line left empty is removed)\n"
 		"Ctrl + Z - Undo New Line, Added / Moved Point, Added Pole, Settings, Generate",
-		"ЛКМ по земле - добавить точку (и столб) в конец линии (пока включено «[[Add Points|Добавить точки]]»)\n"
-		"Ctrl + ЛКМ по земле - добавить угловую точку (пока включено «[[Add Points|Добавить точки]]»)\n"
+		"ЛКМ по земле - добавить угловую точку (и столб) в конец линии (пока включено «[[Add Points|Добавить точки]]»)\n"
+		"Ctrl + ЛКМ по земле - добавить плавную точку (пока включено «[[Add Points|Добавить точки]]»)\n"
 		"ЛКМ по точке - выделить её; Ctrl / Shift + ЛКМ - добавить к выделению\n"
 		"ЛКМ (держать) по точке + движение мыши - двигать её, столб едет следом\n"
 		"Delete - удалить выделенную точку\n"
@@ -196,11 +179,9 @@ WireBuilderPage::WireBuilderPage(QWidget *parent)
 		"Esc - закончить добавление (новая пустая линия удаляется)\n"
 		"Ctrl + Z - отменить создание линии, добавление / сдвиг точки, добавление столба, настройку, генерацию"));
 	hotkeys->setWordWrap(true);
-	hotkeys->setContentsMargins(6, 2, 6, 6);
-	hotkeys_header_ = makeSectionHeader(loc_.hotkeys("Hotkeys", "Горячие клавиши"), hotkeys);
+	hotkeys_header_ = makeFramedSectionHeader(loc_.hotkeys("Hotkeys", "Горячие клавиши"), hotkeys);
 	hotkeys_header_->setToolTip(loc_.tip("Keys and mouse actions of the tool.", "Клавиши и действия мышью для этого инструмента."));
-	layout->addWidget(hotkeys_header_);
-	layout->addWidget(hotkeys);
+	layout->addLayout(framedSectionLayout(hotkeys_header_, hotkeys));
 	layout->addStretch(1);
 
 	{
@@ -271,23 +252,7 @@ void WireBuilderPage::hideEvent(QHideEvent *event)
 
 bool WireBuilderPage::eventFilter(QObject *watched, QEvent *event)
 {
-	if (event->type() == QEvent::Wheel)
-	{
-		const QWidget *widget = qobject_cast<QWidget *>(watched);
-		if (widget && !widget->hasFocus())
-		{
-			event->ignore();
-			return true;
-		}
-	}
-	// A click into a number field selects the whole number, so that a new one can be
-	// typed right away.
-	if (event->type() == QEvent::FocusIn)
-	{
-		if (QAbstractSpinBox *box = qobject_cast<QAbstractSpinBox *>(watched))
-			QTimer::singleShot(0, box, &QAbstractSpinBox::selectAll);
-	}
-	return QWidget::eventFilter(watched, event);
+	return filterFieldEvent(watched, event) || QWidget::eventFilter(watched, event);
 }
 
 QDoubleSpinBox *WireBuilderPage::make_spin_box(double minimum, double maximum, double step, int decimals,
@@ -305,13 +270,15 @@ QDoubleSpinBox *WireBuilderPage::make_spin_box(double minimum, double maximum, d
 	return box;
 }
 
-void WireBuilderPage::add_field(QGridLayout *layout, int row, int side, const QString &label_text, QWidget *field,
+void WireBuilderPage::add_field(QGridLayout *layout, int row, int side, QWidget *label, QWidget *field,
 	const QString &tooltip, const std::function<void()> &reset, QVector<QWidget *> *group)
 {
-	QLabel *label = new QLabel(label_text);
 	label->setToolTip(tooltip);
 	if (side == 1)
 		label->setContentsMargins(8, 0, 0, 0);
+	// Reserve enough for the editable value, even if a large range makes Qt request more.
+	if (auto *spin = qobject_cast<QDoubleSpinBox *>(field))
+		spin->setMinimumWidth(qMin(64, spin->minimumSizeHint().width()));
 	layout->addWidget(label, row, side * 3);
 	layout->addWidget(field, row, side * 3 + 1);
 	QToolButton *reset_button = makeResetButton(loc_.tip("Reset to default", "Сбросить на значение по умолчанию"), this, reset);
@@ -339,20 +306,20 @@ QWidget *WireBuilderPage::build_line_group()
 
 	QHBoxLayout *buttons = new QHBoxLayout;
 	new_line_button_ = new QPushButton(uiText("New Line", "Новая линия"));
-	new_line_button_->setIcon(editor_icon(":/images/icon_add.png"));
+	new_line_button_->setIcon(QIcon(QString::fromUtf8(":/images/icon_add.png")));
 	new_line_button_->setIconSize(BUTTON_ICON_SIZE);
 	new_line_button_->setMinimumHeight(BUTTON_HEIGHT);
 	new_line_button_->setToolTip(loc_.tip(
 		"Create a new line and draw it as a curve, the way a road is drawn: every click on the "
 		"ground adds a point, a pole of the assets of Poles stands there, the wires go from pole "
-		"to pole. Ctrl + click - a corner point. Esc - done.",
+		"to pole. Click for a corner point, Ctrl + click for a smooth point. Esc - done.",
 		"Создать новую линию и нарисовать её кривой, как дорогу: каждый клик по земле добавляет "
 		"точку, в ней встаёт столб из ассетов блока «Столбы», провода идут от столба к столбу. "
-		"Ctrl + клик - угловая точка. Esc - готово."));
+		"Обычный клик ставит угловую точку, Ctrl + клик — плавную. Esc - готово."));
 	buttons->addWidget(new_line_button_);
 
 	new_link_button_ = new QPushButton(uiText("Connect Poles", "Соединить столбы"));
-	new_link_button_->setIcon(editor_icon(":/images/icon_stack.png"));
+	new_link_button_->setIcon(QIcon(QString::fromUtf8(":/images/icon_stack.png")));
 	new_link_button_->setIconSize(BUTTON_ICON_SIZE);
 	new_link_button_->setMinimumHeight(BUTTON_HEIGHT);
 	new_link_button_->setToolTip(loc_.tip(
@@ -371,18 +338,17 @@ QWidget *WireBuilderPage::build_line_group()
 	add_points_button_ = new QPushButton;
 	add_points_button_->setCheckable(true);
 	add_points_button_->setMinimumHeight(BUTTON_HEIGHT);
-	add_points_button_->setIcon(editor_icon(":/images/icons_pencil.png"));
+	add_points_button_->setIcon(QIcon(QString::fromUtf8(":/images/icons_pencil.png")));
 	add_points_button_->setIconSize(BUTTON_ICON_SIZE);
-	add_points_button_->setStyleSheet(primaryButtonStyle());
 	add_points_button_->setToolTip(loc_.tip(
 		"While it is on, every left click on a surface in the viewport adds a point at the end of "
-		"the line, a pole stands there; hold the button to drag it. Ctrl + click - a corner point. "
+		"the line, a pole stands there; hold the button to drag it. Click for a corner point, Ctrl + click for a smooth point. "
 		"Esc turns it off.\n"
 		"The points are dragged with the mouse (the manipulator of the editor is hidden meanwhile); "
 		"to put a point between two others, use Subdivide.",
 		"Пока включено, каждый клик левой кнопкой по поверхности во вьюпорте добавляет точку в "
-		"конец линии, в ней встаёт столб; не отпуская кнопку, её можно тащить. Ctrl + клик - "
-		"угловая точка. Esc выключает.\n"
+		"конец линии, в ней встаёт столб; не отпуская кнопку, её можно тащить. Обычный клик ставит "
+		"угловую точку, Ctrl + клик — плавную. Esc выключает.\n"
 		"Точки двигаются мышью (гизмо редактора на это время прячется); чтобы поставить точку "
 		"между двумя другими - [[Subdivide|«Разделить»]]."));
 	buttons->addWidget(add_points_button_, 1);
@@ -396,9 +362,8 @@ QWidget *WireBuilderPage::build_line_group()
 	add_poles_button_ = new QPushButton;
 	add_poles_button_->setCheckable(true);
 	add_poles_button_->setMinimumHeight(BUTTON_HEIGHT);
-	add_poles_button_->setIcon(editor_icon(":/images/icons_pencil.png"));
+	add_poles_button_->setIcon(QIcon(QString::fromUtf8(":/images/icons_pencil.png")));
 	add_poles_button_->setIconSize(BUTTON_ICON_SIZE);
-	add_poles_button_->setStyleSheet(primaryButtonStyle());
 	add_poles_button_->setToolTip(loc_.tip(
 		"While it is on, every node you select in the viewport or in the World Hierarchy is added "
 		"to the end of the line as a pole - just click the poles one after another. Esc turns "
@@ -425,34 +390,27 @@ QWidget *WireBuilderPage::build_line_group()
 		"Клик по точке выделяет её, Ctrl + клик - добавляет ещё одну.");
 	// The rows of the selected points, in a frame of their own, as in the Road.
 	point_row_ = new QGroupBox(uiText("Point", "Точка"));
-	// The buttons on the left; the fields of the span in two rows on the right, one under
-	// the other.
+	// Keep the span fields below the commands so the dock can shrink.
 	QGridLayout *point_grid = new QGridLayout(point_row_);
 	point_grid->setHorizontalSpacing(3);
 	point_grid->setVerticalSpacing(3);
 	QHBoxLayout *point_row = new QHBoxLayout;
 	point_row->setSpacing(3);
-	point_grid->addLayout(point_row, 0, 0);
+	point_grid->addLayout(point_row, 0, 0, 1, 6);
 	point_grid->setColumnStretch(1, 1);
+	point_grid->setColumnStretch(4, 1);
 	QLabel *point_label = new QLabel(uiText("Selected point", "Выделенная точка"));
 	point_label->setToolTip(point_tooltip);
 	point_row->addWidget(point_label);
 	point_row->addSpacing(6);
-	smooth_button_ = make_small_button(uiText("Smooth", "Плавная"), ":/images/icon_stroke_default.png", point_tooltip);
-	corner_button_ = make_small_button(uiText("Corner", "Угол"), ":/images/icon_curvature.png", point_tooltip);
-	for (QToolButton *button : {smooth_button_, corner_button_})
-	{
-		button->setIcon(makeToggleIcon(button == smooth_button_ ? QString::fromUtf8(":/images/icon_stroke_default.png")
-			: QString::fromUtf8(":/images/icon_curvature.png")));
-		button->setCheckable(true);
-		point_row->addWidget(button);
-	}
-	subdivide_button_ = make_small_button(uiText("Subdivide", "Разделить"), ":/sandworm/images/icon_point.png", loc_.tip(
+	addCurvePointButtons(point_row, point_tooltip, smooth_button_, corner_button_, subdivide_button_);
+	for (auto *button : {smooth_button_, corner_button_, subdivide_button_})
+		button->setMinimumHeight(BUTTON_HEIGHT);
+	subdivide_button_->setToolTip(loc_.tip(
 		"Put a new point in the middle of the line between two neighbouring points. Select both of "
 		"them first: click one, then Ctrl + click the other.",
 		"Поставить новую точку посередине линии между двумя соседними точками. Сначала выделите "
 		"обе: клик по одной, затем Ctrl + клик по другой."));
-	point_row->addWidget(subdivide_button_);
 
 	// The sag and the random of the span from the selected points to the next ones.
 	const auto make_point_field = [this](double minimum, double maximum, double step, int decimals, const QString &tooltip) {
@@ -473,17 +431,17 @@ QWidget *WireBuilderPage::build_line_group()
 		"1 - как у линии, 2 - вдвое ниже, 0 - натянут.");
 	// A field of the span: its caption, the field and its reset button, in the row and the
 	// column (0 - the left pair, 1 - the right one) of the grid.
-	const auto add_point_field = [point_grid](int row, int side, const QString &caption, const QString &tooltip, QDoubleSpinBox *box,
-		QWidget *reset) {
-		QLabel *label = new QLabel(caption);
+	const auto add_point_field = [point_grid](int row, int side, QWidget *label, const QString &tooltip,
+		QDoubleSpinBox *box, QWidget *reset) {
 		label->setToolTip(tooltip);
-		label->setContentsMargins(8, 0, 0, 0);
-		point_grid->addWidget(label, row, 2 + side * 3);
-		point_grid->addWidget(box, row, 3 + side * 3);
-		point_grid->addWidget(reset, row, 4 + side * 3);
+		if (side)
+			label->setContentsMargins(8, 0, 0, 0);
+		point_grid->addWidget(label, row + 1, side * 3);
+		point_grid->addWidget(box, row + 1, side * 3 + 1);
+		point_grid->addWidget(reset, row + 1, side * 3 + 2);
 	};
 	point_sag_ = make_point_field(0.0, 1000.0, 0.1, 2, point_sag_tooltip);
-	add_point_field(0, 0, uiText("Sag ×", "Провисание ×"), point_sag_tooltip, point_sag_,
+	add_point_field(0, 0, shape_label(uiText("Sag ×", "Провисание ×"), ShapeDiagram::Sag), point_sag_tooltip, point_sag_,
 		makeResetButton(loc_.tip("As the line (1)", "Как у линии (1)"), this, [this]() {
 			if (point_sag_->isEnabled())
 				builder_->setSelectedPointsSagScale(1.0);
@@ -501,7 +459,7 @@ QWidget *WireBuilderPage::build_line_group()
 	point_random_ = make_point_field(-1.0, 1000.0, 1.0, 1, point_random_tooltip);
 	point_random_->setSpecialValueText(uiText("Line", "Линии"));
 	point_random_->setSuffix(QString::fromUtf8(" %"));
-	add_point_field(0, 1, uiText("Random", "Разброс"), point_random_tooltip, point_random_,
+	add_point_field(0, 1, shape_label(uiText("Random", "Разброс"), ShapeDiagram::SagRandom), point_random_tooltip, point_random_,
 		makeResetButton(loc_.tip("As the line", "Как у линии"), this, [this]() {
 			if (point_random_->isEnabled())
 				builder_->setSelectedPointsSagRandom(-1.0);
@@ -519,7 +477,7 @@ QWidget *WireBuilderPage::build_line_group()
 		"Толщина пролёта от выделенной точки до следующей, множитель [[Thickness|«Толщины»]] линии: "
 		"1 - как у линии, 2 - вдвое толще. Меш утолщается поперёк провода, длина копий та же.");
 	point_thickness_ = make_point_field(0.0, 1000.0, 0.1, 2, point_thickness_tooltip);
-	add_point_field(1, 0, uiText("Thickness ×", "Толщина ×"), point_thickness_tooltip, point_thickness_,
+	add_point_field(1, 0, shape_label(uiText("Thickness ×", "Толщина ×"), ShapeDiagram::Thickness), point_thickness_tooltip, point_thickness_,
 		makeResetButton(loc_.tip("As the line (1)", "Как у линии (1)"), this, [this]() {
 			if (point_thickness_->isEnabled())
 				builder_->setSelectedPointsThickness(1.0);
@@ -531,11 +489,11 @@ QWidget *WireBuilderPage::build_line_group()
 
 	const QString point_twist_tooltip = loc_.tip(
 		"Turns of the twist the span from the selected point to the next one gets on top of the "
-		"Twist of the line, counted by its mode. 0 - as the line; negative - less, or the other way.",
+		"Twist of the line, counted by its mode. A nonzero value takes priority over Random. Set to 0 to use the line settings.",
 		"Обороты закрутки, которые пролёт от выделенной точки до следующей получает сверх "
-		"[[Twist|«Закрутки»]] линии, по её режиму. 0 - как у линии; минус - меньше или в другую сторону.");
+		"[[Twist|«Закрутки»]] линии, по её режиму. Ненулевое значение имеет приоритет над Random. При 0 действуют настройки линии.");
 	point_twist_ = make_point_field(-1000.0, 1000.0, 0.1, 2, point_twist_tooltip);
-	add_point_field(1, 1, uiText("Twist +", "Закрутка +"), point_twist_tooltip, point_twist_,
+	add_point_field(1, 1, shape_label(uiText("Twist +", "Закрутка +"), ShapeDiagram::Twist), point_twist_tooltip, point_twist_,
 		makeResetButton(loc_.tip("As the line (0)", "Как у линии (0)"), this, [this]() {
 			if (point_twist_->isEnabled())
 				builder_->setSelectedPointsTwist(0.0);
@@ -579,7 +537,9 @@ QWidget *WireBuilderPage::build_line_group()
 		"poles).",
 		"Вкл: последний столб соединяется с первым, линия замыкается в кольцо (нужно минимум три "
 		"столба)."));
-	closed_row->addWidget(closed_, 1);
+	closed_row->addWidget(closed_);
+	closed_row->addWidget(shape_icon(ShapeDiagram::Closed));
+	closed_row->addStretch(1);
 	reset_settings_button_ = new QPushButton(uiText("Reset Line Settings", "Сбросить настройки линии"));
 	reset_settings_button_->setIcon(makeResetIcon());
 	reset_settings_button_->setIconSize(BUTTON_ICON_SIZE);
@@ -660,10 +620,6 @@ QWidget *WireBuilderPage::build_line_group()
 	lines_list_->setAlternatingRowColors(true);
 	lines_list_->setUniformItemSizes(true);
 	lines_list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-	lines_list_->setStyleSheet(QString::fromUtf8(
-		"QListWidget { background-color: #26282b; alternate-background-color: #303338; }"
-		"QListWidget::item { padding: 1px 4px; }"
-		"QListWidget::item:selected { background-color: #2f6fd6; color: white; }"));
 	layout->addWidget(lines_list_);
 	connect(lines_list_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
 		message_.clear();
@@ -671,58 +627,10 @@ QWidget *WireBuilderPage::build_line_group()
 			rescan_lines();
 	});
 
-	// Where the new lines go, as in the Road.
-	const QString parent_tooltip = loc_.tip(
-		"New lines (New Line, Connect Poles, Clone) become children of this node. World root - the "
-		"end of the World Hierarchy; a clone then goes next to its line.",
-		"Новые линии («Новая линия», «Соединить столбы», клон) становятся детьми этой ноды. "
-		"[[World root|Корень мира]] - конец World Hierarchy; клон тогда кладётся рядом со своей линией.");
-	QHBoxLayout *parent_row = new QHBoxLayout;
-	parent_row->setSpacing(3);
-	QLabel *parent_title = new QLabel(uiText("Parent", "Родитель"));
-	parent_title->setToolTip(parent_tooltip);
-	parent_row->addWidget(parent_title);
-	parent_row->addSpacing(6);
-	parent_label_ = new QLabel;
-	parent_label_->setToolTip(parent_tooltip);
-	parent_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-	parent_row->addWidget(parent_label_, 1);
-	QToolButton *parent_select = new QToolButton;
-	parent_select->setText(uiText("Use selected", "Взять выделенную"));
-	parent_select->setIcon(editor_icon(":/images/icon_stack.png"));
-	parent_select->setIconSize(BUTTON_ICON_SIZE);
-	parent_select->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-	parent_select->setFocusPolicy(Qt::NoFocus);
-	parent_select->setStyleSheet(choiceButtonStyle());
-	parent_select->setToolTip(loc_.tip("Make the node selected in the World Hierarchy the parent of the new lines.",
-		"Сделать ноду, выделенную в World Hierarchy, родителем новых линий."));
-	parent_row->addWidget(parent_select);
-	parent_clear_button_ = new QToolButton;
-	parent_clear_button_->setText(uiText("Clear", "Сбросить"));
-	parent_clear_button_->setIcon(editor_icon(":/images/icon_delete_trash.png"));
-	parent_clear_button_->setIconSize(BUTTON_ICON_SIZE);
-	parent_clear_button_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-	parent_clear_button_->setFocusPolicy(Qt::NoFocus);
-	parent_clear_button_->setStyleSheet(choiceButtonStyle());
-	parent_clear_button_->setToolTip(loc_.tip("Put the new lines into the world root again.", "Снова класть новые линии в корень мира."));
-	parent_row->addWidget(parent_clear_button_);
-	layout->addLayout(parent_row);
-	connect(parent_select, &QToolButton::clicked, this, [this]() {
-		const ::UnigineEditor::SelectorNodes *selector = Selection::getSelectorNodes();
-		if (!selector || selector->empty())
-		{
-			message_ = uiText("Select a node in the World Hierarchy to use it as the parent.",
-				"Выделите ноду в World Hierarchy, чтобы сделать её родителем.");
-			refresh();
-			return;
-		}
-		message_.clear();
-		builder_->setParentNode(selector->getNodes()[0]);
-	});
-	connect(parent_clear_button_, &QToolButton::clicked, this, [this]() {
-		message_.clear();
-		builder_->setParentNode(Unigine::NodePtr());
-	});
+	layout->addLayout(WireBuilder::curveParent.makeRow(loc_, [this](const QString &text) {
+		message_ = text;
+		refresh();
+	}));
 
 	connect(new_line_button_, &QPushButton::clicked, this, [this]() {
 		message_.clear();
@@ -775,7 +683,7 @@ QWidget *WireBuilderPage::build_poles_group()
 
 	QHBoxLayout *buttons = new QHBoxLayout;
 	QPushButton *add_button = new QPushButton(uiText("Add Selected Assets", "Добавить выбранные ассеты"));
-	add_button->setIcon(editor_icon(":/images/mods/icon_object_mode.png"));
+	add_button->setIcon(QIcon(QString::fromUtf8(":/images/mods/icon_object_mode.png")));
 	add_button->setIconSize(BUTTON_ICON_SIZE);
 	add_button->setMinimumHeight(BUTTON_HEIGHT);
 	add_button->setToolTip(loc_.tip(
@@ -791,7 +699,7 @@ QWidget *WireBuilderPage::build_poles_group()
 		"последний столб; «Угловой» - столбы на угловых точках."));
 	buttons->addWidget(add_button, 1);
 	pole_clear_button_ = new QPushButton(uiText("Clear", "Очистить"));
-	pole_clear_button_->setIcon(editor_icon(":/images/icon_delete_trash.png"));
+	pole_clear_button_->setIcon(QIcon(QString::fromUtf8(":/images/icon_delete_trash.png")));
 	pole_clear_button_->setIconSize(BUTTON_ICON_SIZE);
 	pole_clear_button_->setMinimumHeight(BUTTON_HEIGHT);
 	pole_clear_button_->setToolTip(loc_.tip("Remove all the assets from the list; the poles are removed too.",
@@ -812,7 +720,6 @@ QWidget *WireBuilderPage::build_poles_group()
 	// axes of the assets under it, then where the poles stand with the attach points.
 	QGridLayout *top = new QGridLayout;
 	top->setColumnStretch(1, 1);
-	top->setColumnStretch(4, 1);
 	QGridLayout *grid = top;
 	// The axes of the pole assets, as in the Road and the Path Placer.
 	const QString turn_note = loc_.tip(
@@ -847,7 +754,6 @@ QWidget *WireBuilderPage::build_poles_group()
 		pole_asset_widgets_ << label << reset_button;
 		for (QAbstractButton *button : group->buttons())
 			pole_asset_widgets_ << button;
-		return buttons_row;
 	};
 	add_axis_row(1, uiText("Forward axis", "Ось вперёд"), forward_tooltip, pole_forward_, [this, defaults]() {
 		WireSettings settings = builder_->getSettings();
@@ -856,7 +762,7 @@ QWidget *WireBuilderPage::build_poles_group()
 			settings.pole_up = defaults.pole_up;
 		builder_->setSettings(settings);
 	});
-	QHBoxLayout *up_row = add_axis_row(2, uiText("Up axis", "Ось вверх"), up_tooltip, pole_up_, [this, defaults]() {
+	add_axis_row(2, uiText("Up axis", "Ось вверх"), up_tooltip, pole_up_, [this, defaults]() {
 		WireSettings settings = builder_->getSettings();
 		settings.pole_up = defaults.pole_up;
 		if (int(settings.pole_up) / 2 == int(settings.pole_forward) / 2)
@@ -875,8 +781,6 @@ QWidget *WireBuilderPage::build_poles_group()
 		"Точки, повёрнутые или наклонённые вручную гизмо, и их столбы снова встают ровно вдоль линии."));
 	connect(reset_turns_button_, &QPushButton::clicked, this, [this]() { builder_->resetPoleTurns(); });
 	pole_asset_widgets_ << reset_turns_button_;
-	// At the right end of the row of the up axis.
-	up_row->addWidget(reset_turns_button_);
 
 	// Where the poles stand: at the points only, or also between them every so many units.
 	const QString spacing_tooltip = loc_.tip(
@@ -886,7 +790,7 @@ QWidget *WireBuilderPage::build_poles_group()
 		"[[At Points|В точках]] - столб в каждой точке кривой.\n"
 		"[[Every|Каждые]] - ещё и между точками, примерно через столько юнитов, равномерно по "
 		"пролёту: точки ставьте только там, где линия поворачивает.");
-	QLabel *spacing_label = new QLabel(uiText("Poles", "Столбы"));
+	auto *spacing_label = shape_label(uiText("Poles", "Столбы"), ShapeDiagram::Spacing);
 	spacing_label->setToolTip(spacing_tooltip);
 	top->addWidget(spacing_label, 3, 0);
 	curve_pole_widgets_ << spacing_label;
@@ -901,7 +805,7 @@ QWidget *WireBuilderPage::build_poles_group()
 		button->setCheckable(true);
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setToolTip(spacing_tooltip);
-		button->setStyleSheet(choiceButtonStyle());
+		button->setMinimumWidth(64);
 		pole_every_->addButton(button, id);
 		spacing_row->addWidget(button);
 		curve_pole_widgets_ << button;
@@ -914,10 +818,11 @@ QWidget *WireBuilderPage::build_poles_group()
 		pole_spacing_->setValue(defaults.pole_spacing);
 		apply_settings();
 	});
-	spacing_row->addWidget(spacing_reset);
+	top->addLayout(spacing_row, 3, 1, 1, 4);
+	top->addWidget(spacing_reset, 3, 5);
 	curve_pole_widgets_ << pole_spacing_ << spacing_reset;
 
-	// The attach points, on the right of where the poles stand.
+	// The attachment name shares its row with the pole rotation reset.
 	const QString attach_tooltip = loc_.tip(
 		"The name of the attach points inside the poles, before their number: with \"wire\" the "
 		"points are the nodes named wire_1, wire_2... (also wire1, Wire.01). Put dummies of such "
@@ -933,17 +838,18 @@ QWidget *WireBuilderPage::build_poles_group()
 		"Во вьюпорте точки показаны жёлтыми точками.");
 	QLabel *attach_label = new QLabel(uiText("Attach Points", "Точки крепления"));
 	attach_label->setToolTip(attach_tooltip);
-	attach_label->setContentsMargins(8, 0, 0, 0);
-	spacing_row->addWidget(attach_label);
+	top->addWidget(attach_label, 4, 0);
 	attach_name_ = new QLineEdit;
 	attach_name_->setToolTip(attach_tooltip);
-	spacing_row->addWidget(attach_name_, 1);
-	top->addLayout(spacing_row, 3, 1, 1, 4);
+	top->addWidget(attach_name_, 4, 1, 1, 3);
 	QToolButton *attach_reset = makeResetButton(loc_.tip("Reset to default", "Сбросить на значение по умолчанию"), this, [this]() {
 		attach_name_->setText(WireSettings().attach_name);
 		apply_settings();
 	});
-	top->addWidget(attach_reset, 3, 5);
+	auto *attach_actions = new QHBoxLayout;
+	attach_actions->addWidget(attach_reset);
+	attach_actions->addWidget(reset_turns_button_);
+	top->addLayout(attach_actions, 4, 4, 1, 2, Qt::AlignRight);
 	attach_widgets_ << attach_label << attach_name_ << attach_reset;
 	connect(attach_name_, &QLineEdit::editingFinished, this, [this]() { apply_settings(); });
 	layout->insertLayout(0, top);
@@ -1006,6 +912,7 @@ void WireBuilderPage::refresh_pole_list()
 	{
 		pole_signature_ = signature;
 		pole_role_boxes_.clear();
+		pole_offsets_.clear();
 		while (QLayoutItem *item = pole_list_->takeAt(0))
 		{
 			if (QWidget *widget = item->widget())
@@ -1047,7 +954,23 @@ void WireBuilderPage::refresh_pole_list()
 				QTimer::singleShot(0, this, [this, k, guids]() { builder_->replacePolePart(k, guids); });
 			};
 			name->on_show = [this, k]() { builder_->showPolePart(k); };
-			QComboBox *role = new QComboBox;
+			QDoubleSpinBox *offset = make_spin_box(0.0, 1000.0, 0.01, 3, loc_.tip(
+				"Extra End Offset in units for wires attached to this pole. Added to the line's End Offset.",
+				"Дополнительный отступ в юнитах для проводов на этом столбе. Складывается с отступом линии."));
+			QWidget *offset_field = new QWidget;
+			QHBoxLayout *offset_layout = new QHBoxLayout(offset_field);
+			offset_layout->setContentsMargins(0, 0, 0, 0);
+			offset_layout->setSpacing(3);
+			QLabel *offset_label = new QLabel(uiText("Offset", "Отступ"));
+			offset_label->setBuddy(offset);
+			offset_label->setToolTip(offset->toolTip());
+			offset_layout->addWidget(offset_label);
+			offset_layout->addWidget(offset);
+			pole_list_->addWidget(offset_field, k, 2);
+			pole_offsets_.append(offset);
+			offset->ensurePolished();
+			keepFieldWidth(offset, POLE_OFFSET_WIDTH);
+			QComboBox *role = new ArtistStyle::Picker;
 			role->addItem(uiText("Pattern", "Паттерн"), int(WIRE_POLE_PATTERN));
 			role->addItem(uiText("Start", "Начало"), int(WIRE_POLE_START));
 			role->addItem(uiText("End", "Конец"), int(WIRE_POLE_END));
@@ -1070,15 +993,20 @@ void WireBuilderPage::refresh_pole_list()
 			remove->setAutoRaise(true);
 			remove->setFocusPolicy(Qt::NoFocus);
 			remove->setToolTip(loc_.tip("Remove the asset from the list.", "Убрать ассет из списка."));
-			pole_list_->addWidget(remove, k, 2);
+			pole_list_->addWidget(remove, k, 3);
 			// Later: the row it is in goes away with the list.
 			connect(remove, &QToolButton::clicked, this, [this, k]() {
 				QTimer::singleShot(0, this, [this, k]() { builder_->removePolePart(k); });
 			});
 		}
 	}
+	const bool all_insulators = std::all_of(parts.cbegin(), parts.cend(),
+		[](const WirePolePart &part) { return part.role == WIRE_POLE_INSULATOR; });
 	for (int k = 0; k < parts.size() && k < pole_role_boxes_.size(); ++k)
 	{
+		if (qAbs(pole_offsets_[k]->value() - parts[k].end_offset) >= 0.0005)
+			pole_offsets_[k]->setValue(parts[k].end_offset);
+		pole_offsets_[k]->parentWidget()->setVisible(all_insulators || parts[k].role != WIRE_POLE_INSULATOR);
 		const int index = pole_role_boxes_[k]->findData(int(parts[k].role));
 		if (pole_role_boxes_[k]->currentIndex() != index)
 			pole_role_boxes_[k]->setCurrentIndex(index);
@@ -1102,14 +1030,15 @@ QWidget *WireBuilderPage::build_sag_group()
 	advanced->setContentsMargins(0, 0, 0, 0);
 	for (QGridLayout *grid : {layout, advanced})
 	{
+		grid->setHorizontalSpacing(3);
 		grid->setColumnStretch(1, 1);
 		grid->setColumnStretch(4, 1);
 	}
-	sag_advanced_header_ = makeSectionHeader(uiText("Advanced Settings", "Дополнительные настройки"), advanced_widget);
+	sag_advanced_header_ = makeFramedSectionHeader(uiText("Advanced Settings", "Дополнительные настройки"), advanced_widget);
+	const auto inset = advanced_widget->contentsMargins();
+	layout->setContentsMargins(inset.left(), 0, inset.right(), 0);
 	sag_advanced_header_->setToolTip(loc_.tip("The other settings of the wires.", "Остальные настройки проводов."));
-	group_layout->addWidget(sag_advanced_header_);
-	group_layout->addWidget(advanced_widget);
-	QVector<QWidget *> labels;
+	group_layout->addLayout(framedSectionLayout(sag_advanced_header_, advanced_widget));
 
 	const QString mode_tooltip = loc_.tip(
 		"How Sag is set. It is how far the wire hangs below the straight line between its ends, "
@@ -1125,19 +1054,33 @@ QWidget *WireBuilderPage::build_sag_group()
 		"провод провисает вчетверо ниже, как настоящие провода, натянутые с одной силой.\n"
 		"[[Percent Of Length|Процент длины]] - часть длины провода: вдвое длинный провисает вдвое ниже.\n"
 		"[[Units|Юниты]] - каждый провод провисает на столько юнитов, какой бы длины он ни был.");
-	sag_mode_ = new QComboBox;
+	sag_mode_ = new ArtistStyle::Picker;
 	sag_mode_->addItem(uiText("Units", "Юниты"), int(WIRE_SAG_UNITS));
 	sag_mode_->addItem(uiText("Percent Of Length", "Процент длины"), int(WIRE_SAG_PERCENT));
 	sag_mode_->addItem(uiText("Like Real Wires", "Как у настоящих"), int(WIRE_SAG_TENSION));
+	sag_mode_->view()->setMinimumWidth(sag_mode_->view()->sizeHintForColumn(0) + 32);
+	sag_mode_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 	sag_mode_->setToolTip(mode_tooltip);
 	sag_mode_->setFocusPolicy(Qt::StrongFocus);
 	sag_mode_->installEventFilter(this);
 	connect(sag_mode_, &QComboBox::currentIndexChanged, this, [this](int) { apply_settings(); });
-	QVector<QWidget *> row_widgets;
-	add_field(layout, 0, 0, uiText("Mode", "Режим"), sag_mode_, mode_tooltip, [this, defaults]() {
-		sag_mode_->setCurrentIndex(sag_mode_->findData(int(defaults.sag_mode)));
-	}, &row_widgets);
-	labels << row_widgets[0];
+	auto *mode_title = shape_label(uiText("Mode", "Режим"), ShapeDiagram::SagMode);
+	mode_title->setToolTip(mode_tooltip);
+	layout->addWidget(mode_title, 0, 0);
+	auto *mode_row = new QHBoxLayout;
+	layout->addLayout(mode_row, 0, 1, 1, 5);
+	mode_row->addWidget(sag_mode_, 1);
+	mode_row->addWidget(makeResetButton(loc_.tip("Reset to default", "Сбросить на значение по умолчанию"), this,
+		[this, defaults]() { sag_mode_->setCurrentIndex(sag_mode_->findData(int(defaults.sag_mode))); }));
+	above_ground_ = new QCheckBox(uiText("Above Ground", "Не ниже земли"));
+	above_ground_->setToolTip(loc_.tip(
+		"On: where a wire would hang below the ground, it lies on it instead, as a cable does. The "
+		"ground is what Lay On of Poles lets through.",
+		"Вкл: где провод провис бы ниже земли, он ложится на неё, как кабель. Земля - то, что "
+		"пропускает [[Lay On|«Класть на»]] из «Столбов»."));
+	above_ground_->setContentsMargins(8, 0, 0, 0);
+	mode_row->addWidget(above_ground_);
+	connect(above_ground_, &QCheckBox::toggled, this, [this](bool) { apply_settings(); });
 
 	const QString sag_tooltip = loc_.tip(
 		"How low the wires hang, by Mode: in units, in percent of the length of a wire, or the "
@@ -1145,10 +1088,7 @@ QWidget *WireBuilderPage::build_sag_group()
 		"Насколько низко провисают провода, по [[Mode|«Режиму»]]: в юнитах, в процентах длины "
 		"провода или провисание провода длиной 10 юнитов. 0 - натянут, прямой.");
 	sag_ = make_spin_box(0.0, 10000.0, 0.05, 3, sag_tooltip);
-	row_widgets.clear();
-	add_field(layout, 1, 0, uiText("Sag", "Провисание"), sag_, sag_tooltip, [this, defaults]() { sag_->setValue(defaults.sag); },
-		&row_widgets);
-	labels << row_widgets[0];
+	add_field(layout, 1, 0, shape_label(uiText("Sag", "Провисание"), ShapeDiagram::Sag), sag_, sag_tooltip, [this, defaults]() { sag_->setValue(defaults.sag); });
 
 	const QString random_tooltip = loc_.tip(
 		"How much more than Sag a wire may hang, in percent of Sag: every wire gets its own sag "
@@ -1161,10 +1101,8 @@ QWidget *WireBuilderPage::build_sag_group()
 		"выше «Провисания». Каждый провод сохраняет своё, пока столбы двигают; [[Seed|«Сид»]] даёт другие.");
 	sag_random_ = make_spin_box(0.0, 1000.0, 1.0, 1, random_tooltip);
 	sag_random_->setSuffix(QString::fromUtf8(" %"));
-	row_widgets.clear();
-	add_field(layout, 1, 1, uiText("Random", "Разброс"), sag_random_, random_tooltip,
-		[this, defaults]() { sag_random_->setValue(defaults.sag_random); }, &row_widgets);
-	labels << row_widgets[0];
+	add_field(layout, 1, 1, shape_label(uiText("Random", "Разброс"), ShapeDiagram::SagRandom), sag_random_, random_tooltip,
+		[this, defaults]() { sag_random_->setValue(defaults.sag_random); });
 
 	const QString angle_tooltip = loc_.tip(
 		"How the wires are cut into segments: a wire turns by at most this many degrees from one "
@@ -1177,10 +1115,8 @@ QWidget *WireBuilderPage::build_sag_group()
 		"изгибается сильнее всего. Меньше - плавнее и больше треугольников.");
 	segment_angle_ = make_spin_box(0.1, 90.0, 0.5, 1, angle_tooltip);
 	segment_angle_->setSuffix(QString::fromUtf8("°"));
-	row_widgets.clear();
-	add_field(advanced, 0, 0, uiText("Bend Angle", "Угол изгиба"), segment_angle_, angle_tooltip,
-		[this, defaults]() { segment_angle_->setValue(defaults.segment_angle); }, &row_widgets);
-	labels << row_widgets[0];
+	add_field(advanced, 0, 0, shape_label(uiText("Bend Angle", "Угол изгиба"), ShapeDiagram::Bend), segment_angle_, angle_tooltip,
+		[this, defaults]() { segment_angle_->setValue(defaults.segment_angle); });
 
 	const QString min_tooltip = loc_.tip(
 		"The fewest segments a wire has, however straight it is: short or tight wires do not get "
@@ -1194,10 +1130,8 @@ QWidget *WireBuilderPage::build_sag_group()
 	min_segments_->installEventFilter(this);
 	enableSpinBoxDrag(min_segments_);
 	connect(min_segments_, &QSpinBox::valueChanged, this, [this](int) { apply_settings(); });
-	row_widgets.clear();
-	add_field(advanced, 0, 1, uiText("Min Segments", "Мин. сегментов"), min_segments_, min_tooltip,
-		[this, defaults]() { min_segments_->setValue(defaults.min_segments); }, &row_widgets);
-	labels << row_widgets[0];
+	add_field(advanced, 0, 1, shape_label(uiText("Min Segments", "Мин. сегментов"), ShapeDiagram::Segments), min_segments_, min_tooltip,
+		[this, defaults]() { min_segments_->setValue(defaults.min_segments); });
 
 	const QString max_tooltip = loc_.tip(
 		"The longest a segment may be, in units: a longer one is cut into equal ones. Needed only "
@@ -1208,20 +1142,8 @@ QWidget *WireBuilderPage::build_sag_group()
 		"участках провода. Выкл - без ограничения, сегменты задаются только изгибом.");
 	max_segment_length_ = make_spin_box(0.0, 10000.0, 0.5, 2, max_tooltip);
 	max_segment_length_->setSpecialValueText(uiText("Off", "Выкл"));
-	row_widgets.clear();
-	add_field(advanced, 1, 1, uiText("Max Length", "Макс. длина"), max_segment_length_, max_tooltip,
-		[this, defaults]() { max_segment_length_->setValue(defaults.max_segment_length); }, &row_widgets);
-	labels << row_widgets[0];
-
-	above_ground_ = new QCheckBox(uiText("Above Ground", "Не ниже земли"));
-	above_ground_->setToolTip(loc_.tip(
-		"On: where a wire would hang below the ground, it lies on it instead, as a cable does. The "
-		"ground is what Lay On of Poles lets through.",
-		"Вкл: где провод провис бы ниже земли, он ложится на неё, как кабель. Земля - то, что "
-		"пропускает [[Lay On|«Класть на»]] из «Столбов»."));
-	above_ground_->setContentsMargins(8, 0, 0, 0);
-	layout->addWidget(above_ground_, 0, 3, 1, 3);
-	connect(above_ground_, &QCheckBox::toggled, this, [this](bool) { apply_settings(); });
+	add_field(advanced, 1, 1, shape_label(uiText("Max Length", "Макс. длина"), ShapeDiagram::SegmentLength), max_segment_length_, max_tooltip,
+		[this, defaults]() { max_segment_length_->setValue(defaults.max_segment_length); });
 
 	const QString seed_tooltip = loc_.tip(
 		"Another number - other random sags and turns of the wires.",
@@ -1235,14 +1157,17 @@ QWidget *WireBuilderPage::build_sag_group()
 	connect(seed_, &QSpinBox::valueChanged, this, [this](int) { apply_settings(); });
 	// The field and a dice that puts a random number into it, as the seeds of the editor
 	// have (Cluster Paint).
-	QWidget *seed_field = new QWidget;
-	QHBoxLayout *seed_layout = new QHBoxLayout(seed_field);
+	auto *seed_layout = new QHBoxLayout;
+	advanced->addLayout(seed_layout, 1, 0, 1, 2);
 	seed_layout->setContentsMargins(0, 0, 0, 0);
 	seed_layout->setSpacing(3);
+	auto *seed_label = new QLabel(uiText("Seed", "Сид"));
+	seed_label->setToolTip(seed_tooltip);
+	seed_layout->addWidget(seed_label);
 	seed_layout->addWidget(seed_, 1);
 	QToolButton *seed_random = new QToolButton;
 	seed_random->setFixedSize(20, 20);
-	seed_random->setIcon(editor_icon(":/images/icon_dice.png"));
+	seed_random->setIcon(QIcon(QString::fromUtf8(":/images/icon_dice.png")));
 	seed_random->setAutoRaise(true);
 	seed_random->setFocusPolicy(Qt::NoFocus);
 	seed_random->setToolTip(loc_.tip("Generate a random seed.", "Сгенерировать случайный сид."));
@@ -1251,21 +1176,19 @@ QWidget *WireBuilderPage::build_sag_group()
 		seed_->setValue(WireBuilder::randomSeed());
 	});
 	// A new line gets a random seed; the reset gives another one.
-	row_widgets.clear();
-	add_field(advanced, 1, 0, uiText("Seed", "Сид"), seed_field, seed_tooltip, [this, seed_random]() { seed_random->click(); },
-		&row_widgets);
-	labels << row_widgets[0];
-	// There is no default seed: a new line gets a random one, so does its reset.
-	row_widgets[2]->setToolTip(loc_.tip("A new random seed, as a new line gets.", "Новый случайный сид, как у новой линии."));
+	advanced->addWidget(makeResetButton(loc_.tip("A new random seed, as a new line gets.", "Новый случайный сид, как у новой линии."),
+		this, [seed_random]() { seed_random->click(); }), 1, 2);
 
-	// The labels of the two grids as wide, so that their fields stand one under another.
-	int label_width = 0;
-	for (QWidget *label : labels)
-		label_width = qMax(label_width, label->sizeHint().width());
-	for (QGridLayout *grid : {layout, advanced})
+	// Align each pair of columns without reserving the longest caption twice.
+	for (int column : {0, 3})
 	{
-		grid->setColumnMinimumWidth(0, label_width);
-		grid->setColumnMinimumWidth(3, label_width);
+		int width = 0;
+		for (auto *grid : {layout, advanced})
+			for (int row = 0; row < grid->rowCount(); ++row)
+				if (auto *item = grid->itemAtPosition(row, column); item && item->widget())
+					width = qMax(width, item->widget()->sizeHint().width());
+		for (auto *grid : {layout, advanced})
+			grid->setColumnMinimumWidth(column, width);
 	}
 	return group;
 }
@@ -1310,12 +1233,12 @@ QWidget *WireBuilderPage::build_shape_group()
 		"[[Tube|Трубка]] - круглая трубка настоящей толщины, для толстых кабелей вблизи.\n"
 		"[[Mesh|Меш]] - меш проекта раскладывается вдоль каждого провода раз за разом, каждая "
 		"копия изгибается по нему: витой кабель, цепь; материалы у него свои.");
-	QLabel *shape_label = new QLabel(uiText("Make Of", "Сделать из"));
-	shape_label->setToolTip(shape_tooltip);
-	layout->addWidget(shape_label, row, 0);
-	first_labels << shape_label;
+	QLabel *shape_title = new QLabel(uiText("Make Of", "Сделать из"));
+	shape_title->setToolTip(shape_tooltip);
 	QHBoxLayout *shape_row = new QHBoxLayout;
 	shape_row->setSpacing(3);
+	shape_row->addWidget(shape_title);
+	shape_row->addSpacing(4);
 	shape_ = new QButtonGroup(this);
 	const QString names[] = {uiText("Cross", "Крестовина"), uiText("Ribbon", "Лента"), uiText("Tube", "Трубка"),
 		uiText("Mesh", "Меш")};
@@ -1325,18 +1248,18 @@ QWidget *WireBuilderPage::build_shape_group()
 	{
 		QToolButton *button = new QToolButton;
 		button->setText(names[id]);
-		button->setIcon(editor_icon(icons[id]));
+		button->setIcon(QIcon(QString::fromUtf8(icons[id])));
 		button->setIconSize(BUTTON_ICON_SIZE);
 		button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 		button->setCheckable(true);
 		button->setFocusPolicy(Qt::NoFocus);
 		button->setToolTip(shape_tooltip);
-		button->setStyleSheet(choiceButtonStyle());
+		button->setMinimumHeight(BUTTON_HEIGHT);
 		shape_->addButton(button, id);
 		shape_row->addWidget(button);
 	}
 	shape_row->addStretch(1);
-	layout->addLayout(shape_row, row, 1, 1, 5);
+	layout->addLayout(shape_row, row, 0, 1, 6);
 	connect(shape_, &QButtonGroup::idClicked, this, [this](int) { apply_settings(); });
 	++row;
 
@@ -1346,7 +1269,7 @@ QWidget *WireBuilderPage::build_shape_group()
 		"Ширина полоски крестовины или ленты, диаметр трубки, в юнитах. Для крестовины с альфой "
 		"делайте её чуть шире провода, нарисованного в текстуре.");
 	thickness_ = make_spin_box(0.0001, 100.0, 0.005, 4, thickness_tooltip);
-	add_field(layout, row, 0, uiText("Thickness", "Толщина"), thickness_, thickness_tooltip,
+	add_field(layout, row, 0, shape_label(uiText("Thickness", "Толщина"), ShapeDiagram::Thickness), thickness_, thickness_tooltip,
 		[this, defaults]() { thickness_->setValue(defaults.thickness); }, &strip_widgets_);
 
 	const QString sides_tooltip = loc_.tip("How many sides the tube has around.", "Сколько граней у трубки по кругу.");
@@ -1357,9 +1280,29 @@ QWidget *WireBuilderPage::build_shape_group()
 	sides_->installEventFilter(this);
 	enableSpinBoxDrag(sides_);
 	connect(sides_, &QSpinBox::valueChanged, this, [this](int) { apply_settings(); });
-	add_field(layout, row, 1, uiText("Sides", "Граней"), sides_, sides_tooltip, [this, defaults]() { sides_->setValue(defaults.sides); },
+	add_field(layout, row, 1, shape_label(uiText("Sides", "Граней"), ShapeDiagram::Sides), sides_, sides_tooltip, [this, defaults]() { sides_->setValue(defaults.sides); },
 		&tube_widgets_);
+
+	ribbon_options_ = new QWidget;
+	QHBoxLayout *ribbon_row = new QHBoxLayout(ribbon_options_);
+	ribbon_row->setContentsMargins(0, 0, 0, 0);
 	++row;
+	layout->addWidget(ribbon_options_, row++, 0, 1, 6);
+	ribbon_center_edge_ = new QCheckBox(uiText("Center Edge", "Центральное ребро"));
+	ribbon_center_edge_->setToolTip(loc_.tip("Split the ribbon along its center.", "Разделить ленту ребром вдоль середины."));
+	connect(ribbon_center_edge_, &QCheckBox::toggled, this, [this](bool) { apply_settings(); });
+	ribbon_row->addWidget(ribbon_center_edge_);
+	const QString bend_tip = loc_.tip(
+		"Center edge displacement in units at midspan. Both attachment points stay flat. Change the sign to reverse the bend.",
+		"Смещение центрального ребра в середине пролёта, в юнитах. У обоих креплений лента плоская. Знак меняет сторону изгиба.");
+	ribbon_bend_ = make_spin_box(-100.0, 100.0, 0.001, 4, bend_tip);
+	ribbon_bend_field_ = new QWidget;
+	QGridLayout *bend_layout = new QGridLayout(ribbon_bend_field_);
+	bend_layout->setContentsMargins(0, 0, 0, 0);
+	bend_layout->setColumnStretch(1, 1);
+	add_field(bend_layout, 0, 0, shape_label(uiText("Bend", "Изгиб"), ShapeDiagram::RibbonBend), ribbon_bend_, bend_tip,
+		[this, defaults]() { ribbon_bend_->setValue(defaults.ribbon_bend); });
+	ribbon_row->addWidget(ribbon_bend_field_, 1);
 
 	const QString rotation_tooltip = loc_.tip(
 		"How the shape is turned about the wire at its start, in degrees. For a cross 45° often "
@@ -1369,7 +1312,7 @@ QWidget *WireBuilderPage::build_shape_group()
 	rotation_ = make_spin_box(-360.0, 360.0, 5.0, 1, rotation_tooltip);
 	rotation_->setSuffix(QString::fromUtf8("°"));
 	QVector<QWidget *> rotation_row;
-	add_field(advanced, advanced_row, 0, uiText("Rotation", "Поворот"), rotation_, rotation_tooltip,
+	add_field(advanced, advanced_row, 0, shape_label(uiText("Rotation", "Поворот"), ShapeDiagram::Roll), rotation_, rotation_tooltip,
 		[this, defaults]() { rotation_->setValue(defaults.rotation); }, &rotation_row);
 	first_labels << rotation_row[0];
 	random_rotation_ = new QCheckBox(uiText("Random", "Случайно"));
@@ -1398,18 +1341,35 @@ QWidget *WireBuilderPage::build_shape_group()
 		"закручен больше раз.");
 	twist_ = make_spin_box(-1000.0, 1000.0, 0.1, 2, twist_tooltip);
 	QVector<QWidget *> twist_row;
-	add_field(advanced, advanced_row, 0, uiText("Twist", "Закрутка"), twist_, twist_tooltip,
+	add_field(advanced, advanced_row, 0, shape_label(uiText("Twist", "Закрутка"), ShapeDiagram::Twist), twist_, twist_tooltip,
 		[this, defaults]() { twist_->setValue(defaults.twist); }, &twist_row);
 	first_labels << twist_row[0];
-	twist_mode_ = new QComboBox;
+	twist_mode_ = new ArtistStyle::Picker;
 	twist_mode_->addItem(uiText("Turns Per Span", "Оборотов на пролёт"), int(WIRE_TWIST_PER_SPAN));
 	twist_mode_->addItem(uiText("Turns Per Unit", "Оборотов на юнит"), int(WIRE_TWIST_PER_UNIT));
 	twist_mode_->setToolTip(twist_mode_tooltip);
 	twist_mode_->setFocusPolicy(Qt::StrongFocus);
 	twist_mode_->installEventFilter(this);
 	connect(twist_mode_, &QComboBox::currentIndexChanged, this, [this](int) { apply_settings(); });
-	advanced->addWidget(twist_mode_, advanced_row, 3, 1, 3);
+
+
+	const QString orientation_tip = loc_.tip(
+		"Free uses the requested twist. Same rounds to the nearest full turn. Flipped rounds to the nearest half-integer turn so the opposite face arrives at the pole.",
+		"Свободно — точная закрутка. Как в начале — округление до целого оборота. Перевёрнуто — до целого числа оборотов плюс половина, чтобы к столбу пришла обратная сторона.");
+	end_orientation_ = new ArtistStyle::Picker;
+	end_orientation_->addItem(uiText("End: Free", "Конец: свободно"), int(WIRE_END_FREE));
+	end_orientation_->addItem(uiText("End: Same", "Конец: как в начале"), int(WIRE_END_SAME));
+	end_orientation_->addItem(uiText("End: Flipped", "Конец: перевёрнут"), int(WIRE_END_FLIPPED));
+	end_orientation_->setToolTip(orientation_tip);
+	end_orientation_->setFocusPolicy(Qt::StrongFocus);
+	end_orientation_->installEventFilter(this);
+	connect(end_orientation_, &QComboBox::currentIndexChanged, this, [this](int) { apply_settings(); });
+	auto *twist_options = new QHBoxLayout;
+	twist_options->setSpacing(3);
+	twist_options->addWidget(twist_mode_, 1);
+	twist_options->addWidget(end_orientation_, 1);
 	++advanced_row;
+	advanced->addLayout(twist_options, advanced_row++, 0, 1, 6);
 
 	const QString twist_step_tooltip = loc_.tip(
 		"A strip or a tube turns by the twist at its joints only. A segment longer than this many "
@@ -1421,22 +1381,26 @@ QWidget *WireBuilderPage::build_shape_group()
 	twist_step_ = make_spin_box(0.0, 180.0, 5.0, 1, twist_step_tooltip);
 	twist_step_->setSuffix(QString::fromUtf8("°"));
 	twist_step_->setSpecialValueText(uiText("Off", "Выкл"));
-	add_field(advanced, advanced_row, 0, uiText("Twist Step", "Шаг закрутки"), twist_step_, twist_step_tooltip,
+	add_field(advanced, advanced_row, 0, shape_label(uiText("Twist Step", "Шаг закрутки"), ShapeDiagram::TwistStep), twist_step_, twist_step_tooltip,
 		[this, defaults]() { twist_step_->setValue(defaults.twist_step); }, &twist_step_widgets_);
 	first_labels << twist_step_widgets_[0];
+	random_twist_ = new QCheckBox(uiText("Random", "Случайно"));
+	random_twist_->setToolTip(loc_.tip(
+		"Spans with Twist + set to 0 have a 50% chance to use the line twist. Change Seed to pick a different set of spans.",
+		"Пролёты с нулевым Twist + получают закрутку линии с вероятностью 50 %. Измените сид, чтобы выбрать другие пролёты."));
+	random_twist_->setContentsMargins(8, 0, 0, 0);
+	connect(random_twist_, &QCheckBox::toggled, this, [this](bool) { apply_settings(); });
+	advanced->addWidget(random_twist_, advanced_row, 3, 1, 3);
 	++advanced_row;
 
 	const QString end_offset_tooltip = loc_.tip(
-		"How far from its attach points every wire starts and ends, in units: both ends move "
-		"along the wire toward each other. For a chain or a cable tied to the middle of a post - "
-		"the radius of the post, so that it does not go into it. 0 - right at the points.",
-		"Насколько дальше от точек крепления начинается и кончается каждый провод, в юнитах: "
-		"оба конца сдвигаются вдоль провода навстречу друг другу. Для цепи или кабеля, "
-		"привязанных к середине столбика, - радиус столбика, чтобы они в него не уходили. "
-		"0 - прямо в точках.");
+		"Distance from the attach point along the pole's Forward axis, in units. The outgoing wire starts "
+		"on the positive side and the incoming wire ends on the negative side. Without a pole, the offset follows the span.",
+		"Отступ от точки крепления в юнитах вдоль оси Forward столба. Исходящий провод начинается "
+		"со стороны положительной оси, входящий заканчивается с противоположной. Без столба отступ идёт вдоль пролёта.");
 	end_offset_ = make_spin_box(0.0, 1000.0, 0.01, 3, end_offset_tooltip);
 	QVector<QWidget *> end_offset_row;
-	add_field(advanced, advanced_row, 0, uiText("End Offset", "Отступ концов"), end_offset_, end_offset_tooltip,
+	add_field(advanced, advanced_row, 0, shape_label(uiText("End Offset", "Отступ концов"), ShapeDiagram::EndOffset), end_offset_, end_offset_tooltip,
 		[this, defaults]() { end_offset_->setValue(defaults.end_offset); }, &end_offset_row);
 	first_labels << end_offset_row[0];
 	++advanced_row;
@@ -1526,7 +1490,7 @@ QWidget *WireBuilderPage::build_shape_group()
 		"The scale of the mesh, all its axes: its thickness and the length of one copy along the wire.",
 		"Масштаб меша по всем осям: его толщина и длина одной копии вдоль провода.");
 	mesh_scale_ = make_spin_box(0.001, 1000.0, 0.05, 3, scale_tooltip);
-	add_field(layout, row, 0, uiText("Scale", "Масштаб"), mesh_scale_, scale_tooltip,
+	add_field(layout, row, 0, shape_label(uiText("Scale", "Масштаб"), ShapeDiagram::Scale), mesh_scale_, scale_tooltip,
 		[this, defaults]() { mesh_scale_->setValue(defaults.mesh_scale); }, &mesh_widgets_);
 	const QString angle_tooltip = loc_.tip(
 		"The mesh gets more segments only where the wire bends or twists it by more than this "
@@ -1538,7 +1502,7 @@ QWidget *WireBuilderPage::build_shape_group()
 	mesh_angle_ = make_spin_box(0.0, 90.0, 1.0, 1, angle_tooltip);
 	mesh_angle_->setSuffix(QString::fromUtf8("°"));
 	mesh_angle_->setSpecialValueText(uiText("Off", "Выкл"));
-	add_field(layout, row, 1, uiText("Mesh Angle", "Угол меша"), mesh_angle_, angle_tooltip,
+	add_field(layout, row, 1, shape_label(uiText("Mesh Angle", "Угол меша"), ShapeDiagram::MeshAngle), mesh_angle_, angle_tooltip,
 		[this, defaults]() { mesh_angle_->setValue(defaults.mesh_angle); }, &mesh_widgets_);
 	++row;
 
@@ -1583,16 +1547,17 @@ QWidget *WireBuilderPage::build_shape_group()
 		"своя нода и свой меш с проводами, середина которых в его квадрате, - то, что далеко, не "
 		"рисуется. Линия режется у столбов - во вьюпорте там жёлтые плоскости. 0 - вся линия одним куском.");
 	piece_size_ = make_spin_box(0.0, 100000.0, 10.0, 1, piece_tooltip);
-	add_field(advanced, advanced_row, 0, uiText("Piece Size", "Размер куска"), piece_size_, piece_tooltip,
+	add_field(advanced, advanced_row, 0, shape_label(uiText("Piece Size", "Размер куска"), ShapeDiagram::GridSize), piece_size_, piece_tooltip,
 		[this, defaults]() { piece_size_->setValue(defaults.piece_size); }, &piece_row);
 	first_labels << piece_row[0];
 	++advanced_row;
 
-	shape_advanced_header_ = makeSectionHeader(uiText("Advanced Settings", "Дополнительные настройки"), advanced_widget);
+	shape_advanced_header_ = makeFramedSectionHeader(uiText("Advanced Settings", "Дополнительные настройки"), advanced_widget);
+	const auto inset = advanced_widget->contentsMargins();
+	layout->setContentsMargins(inset.left(), 0, inset.right(), 0);
 	shape_advanced_header_->setToolTip(loc_.tip("The rotation and the twist of the wires, the offset of their ends, the size of the pieces.",
 		"Поворот и закрутка проводов, отступ их концов, размер кусков."));
-	group_layout->addWidget(shape_advanced_header_);
-	group_layout->addWidget(advanced_widget);
+	group_layout->addLayout(framedSectionLayout(shape_advanced_header_, advanced_widget));
 	// The labels that are always there set the first column of both grids alike, so that
 	// the fields under the header stand under those above it.
 	int label_width = 0;
@@ -1685,36 +1650,11 @@ QWidget *WireBuilderPage::build_texture_group()
 		"and 180 degrees.",
 		"Поворот текстуры на проводе, в градусах. 0 - провод идёт вдоль V (вверх по текстуре); 90 - "
 		"вдоль U (провод нарисован слева направо). Диск залипает на 0, 45, 90, 135 и 180 градусах.");
-	uv_rotation_ = makeAngleDial(-180, 180);
-	uv_rotation_->setWrapping(true);
-	uv_rotation_->setFixedSize(56, 56);
-	uv_rotation_->setToolTip(rotation_tooltip);
-	uv_rotation_->setFocusPolicy(Qt::StrongFocus);
-	uv_rotation_->installEventFilter(this);
-	uv_rotation_value_ = new QLabel;
-	uv_rotation_value_->setToolTip(rotation_tooltip);
-	QHBoxLayout *rotation_layout = new QHBoxLayout;
-	rotation_layout->setSpacing(6);
-	rotation_layout->addWidget(uv_rotation_, 0, Qt::AlignVCenter);
-	QVBoxLayout *rotation_info = new QVBoxLayout;
-	rotation_info->setSpacing(1);
-	rotation_info->addStretch(1);
-	QLabel *rotation_label = new QLabel(uiText("UV Rotation", "Поворот UV"));
-	rotation_label->setToolTip(rotation_tooltip);
-	rotation_info->addWidget(rotation_label);
-	rotation_info->addWidget(uv_rotation_value_);
-	rotation_info->addStretch(1);
-	rotation_layout->addLayout(rotation_info);
-	rotation_layout->addWidget(makeResetButton(reset_tooltip, this, [this, defaults]() {
-		uv_rotation_->setValue(int(defaults.uv_rotation));
-	}), 0, Qt::AlignVCenter);
+	auto *rotation_layout = makeUvRotation(uv_rotation_, this, int(defaults.uv_rotation), rotation_tooltip, reset_tooltip);
 	group_layout->addSpacing(24);
 	group_layout->addLayout(rotation_layout);
 	group_layout->addStretch(1);
-	connect(uv_rotation_, &QDial::valueChanged, this, [this](int angle) {
-		uv_rotation_value_->setText(QString::fromUtf8("%1°").arg(angle));
-		apply_settings();
-	});
+	connect(uv_rotation_, &QDial::valueChanged, this, [this]() { apply_settings(); });
 
 	// A mesh has the textures of its asset.
 	strip_widgets_ << group;
@@ -1756,13 +1696,13 @@ QWidget *WireBuilderPage::build_output_group()
 	lod_factor_->installEventFilter(this);
 	enableSpinBoxDrag(lod_factor_);
 	connect(lod_factor_, &QSpinBox::valueChanged, this, [this](int) { apply_settings(); });
-	add_field(layout, 3, 0, uiText("Simplify", "Упростить в"), lod_factor_, factor_tooltip,
+	add_field(layout, 3, 0, new QLabel(uiText("Simplify", "Упростить в")), lod_factor_, factor_tooltip,
 		[this, defaults]() { lod_factor_->setValue(defaults.lod_factor); }, &lod_widgets_);
 	const QString lod_distance_tooltip = loc_.tip(
 		"From what distance to the camera the LOD is seen instead of the full wires, in units.",
 		"С какого расстояния до камеры вместо полных проводов виден LOD, в юнитах.");
 	lod_distance_ = make_spin_box(0.0, 1000000.0, 5.0, 1, lod_distance_tooltip);
-	add_field(layout, 4, 0, uiText("LOD Distance", "Дистанция LOD"), lod_distance_, lod_distance_tooltip,
+	add_field(layout, 4, 0, new QLabel(uiText("LOD Distance", "Дистанция LOD")), lod_distance_, lod_distance_tooltip,
 		[this, defaults]() { lod_distance_->setValue(defaults.lod_distance); }, &lod_widgets_);
 	const QString lod_fade_tooltip = loc_.tip(
 		"Over what distance the full wires and the LOD fade into each other, in units. 0 - they switch "
@@ -1770,7 +1710,7 @@ QWidget *WireBuilderPage::build_output_group()
 		"На каком расстоянии полные провода и LOD плавно сменяют друг друга, в юнитах. 0 - "
 		"переключаются сразу.");
 	lod_fade_ = make_spin_box(0.0, 1000000.0, 1.0, 1, lod_fade_tooltip);
-	add_field(layout, 4, 1, uiText("LOD Fade", "Затухание LOD"), lod_fade_, lod_fade_tooltip,
+	add_field(layout, 4, 1, new QLabel(uiText("LOD Fade", "Затухание LOD")), lod_fade_, lod_fade_tooltip,
 		[this, defaults]() { lod_fade_->setValue(defaults.lod_fade); }, &lod_widgets_);
 
 	// As the distances of a decal of the Road.
@@ -1781,7 +1721,7 @@ QWidget *WireBuilderPage::build_output_group()
 		"inf - видны всегда. Куски получают значение сразу.");
 	visible_distance_ = make_spin_box(0.0, 1000000.0, 10.0, 1, visible_tooltip);
 	visible_distance_->setSpecialValueText(QString::fromUtf8("inf"));
-	add_field(layout, 1, 0, uiText("Visible Distance", "Видны до"), visible_distance_, visible_tooltip,
+	add_field(layout, 1, 0, new QLabel(uiText("Visible Distance", "Видны до")), visible_distance_, visible_tooltip,
 		[this, defaults]() { visible_distance_->setValue(defaults.visible_distance); });
 	const QString fade_tooltip = loc_.tip(
 		"Over what distance after Visible Distance the wires fade out smoothly, in units (Max Fade "
@@ -1789,7 +1729,7 @@ QWidget *WireBuilderPage::build_output_group()
 		"На каком расстоянии после [[Visible Distance|«Видны до»]] провода плавно исчезают, в "
 		"юнитах (Max Fade Distance). 0 - пропадают сразу.");
 	fade_distance_ = make_spin_box(0.0, 1000000.0, 5.0, 1, fade_tooltip);
-	add_field(layout, 1, 1, uiText("Fade Distance", "Затухание"), fade_distance_, fade_tooltip,
+	add_field(layout, 1, 1, new QLabel(uiText("Fade Distance", "Затухание")), fade_distance_, fade_tooltip,
 		[this, defaults]() { fade_distance_->setValue(defaults.fade_distance); });
 
 	const QString folder_tooltip = loc_.tip(
@@ -1840,6 +1780,8 @@ WireSettings WireBuilderPage::read_settings() const
 	settings.closed = closed_->isChecked();
 	settings.pole_every = pole_every_->checkedId() == 1;
 	settings.pole_spacing = field_value(pole_spacing_, current.pole_spacing);
+	for (int k = 0; k < settings.pole_parts.size() && k < pole_offsets_.size(); ++k)
+		settings.pole_parts[k].end_offset = field_value(pole_offsets_[k], current.pole_parts[k].end_offset);
 	settings.pole_on_ground = pole_on_ground_->isChecked();
 	settings.ground = ground_filter_->getFilter();
 	settings.sag_mode = WireSagMode(sag_mode_->currentData().toInt());
@@ -1853,6 +1795,9 @@ WireSettings WireBuilderPage::read_settings() const
 	settings.shape = WireShapeKind(qMax(0, shape_->checkedId()));
 	settings.thickness = field_value(thickness_, current.thickness);
 	settings.sides = sides_->value();
+	settings.ribbon_center_edge = ribbon_center_edge_->isChecked();
+	settings.ribbon_bend = field_value(ribbon_bend_, current.ribbon_bend);
+	settings.end_orientation = WireEndOrientation(end_orientation_->currentData().toInt());
 	settings.rotation = field_value(rotation_, current.rotation);
 	settings.random_rotation = random_rotation_->isChecked();
 	settings.twist_mode = WireTwistMode(twist_mode_->currentData().toInt());
@@ -1863,6 +1808,7 @@ WireSettings WireBuilderPage::read_settings() const
 	settings.mesh_scale = field_value(mesh_scale_, current.mesh_scale);
 	settings.mesh_angle = field_value(mesh_angle_, current.mesh_angle);
 	settings.twist_step = field_value(twist_step_, current.twist_step);
+	settings.random_twist = random_twist_->isChecked();
 	settings.end_offset = field_value(end_offset_, current.end_offset);
 	settings.piece_size = field_value(piece_size_, current.piece_size);
 	settings.visible_distance = field_value(visible_distance_, current.visible_distance);
@@ -1923,6 +1869,9 @@ void WireBuilderPage::refresh()
 	if (QAbstractButton *button = shape_->button(settings.shape))
 		button->setChecked(true);
 	show_value(thickness_, settings.thickness);
+	ribbon_center_edge_->setChecked(settings.ribbon_center_edge);
+	show_value(ribbon_bend_, settings.ribbon_bend);
+	end_orientation_->setCurrentIndex(end_orientation_->findData(int(settings.end_orientation)));
 	if (!sides_->hasFocus() || from_elsewhere)
 		sides_->setValue(settings.sides);
 	show_value(rotation_, settings.rotation);
@@ -1933,10 +1882,10 @@ void WireBuilderPage::refresh()
 	show_value(uv_width_, settings.uv_width);
 	if (!uv_rotation_->isSliderDown())
 		uv_rotation_->setValue(qRound(settings.uv_rotation));
-	uv_rotation_value_->setText(QString::fromUtf8("%1°").arg(uv_rotation_->value()));
 	show_value(mesh_scale_, settings.mesh_scale);
 	show_value(mesh_angle_, settings.mesh_angle);
 	show_value(twist_step_, settings.twist_step);
+	random_twist_->setChecked(settings.random_twist);
 	show_value(end_offset_, settings.end_offset);
 	if (QAbstractButton *button = mesh_forward_->button(settings.mesh_forward))
 		button->setChecked(true);
@@ -1972,14 +1921,19 @@ void WireBuilderPage::refresh()
 		widget->setVisible(!mesh);
 	for (QWidget *widget : tube_widgets_)
 		widget->setVisible(settings.shape == WIRE_SHAPE_TUBE);
+	ribbon_options_->setVisible(settings.shape == WIRE_SHAPE_RIBBON);
+	ribbon_bend_field_->setVisible(settings.ribbon_center_edge);
 	for (QWidget *widget : mesh_widgets_)
 		widget->setVisible(mesh);
+	const bool has_twist = builder_->hasTwist();
 	for (QWidget *widget : twist_step_widgets_)
-		widget->setVisible(!mesh && builder_->hasTwist());
+		widget->setVisible(!mesh && has_twist);
+	end_orientation_->setVisible(has_twist);
+	random_twist_->setVisible(has_twist);
 	for (QWidget *widget : lod_widgets_)
 		widget->setVisible(!mesh && settings.lod);
 	// How the twist is counted, only while something is twisted.
-	twist_mode_->setVisible(builder_->hasTwist());
+	twist_mode_->setVisible(has_twist);
 
 	// What is only about the poles: not for a garland (a curve with no assets of poles);
 	// On Ground not for insulators that stand at the points themselves either. A line of
@@ -2023,7 +1977,7 @@ void WireBuilderPage::refresh()
 		line_label_->setText(uiText("No line. Press New Line, or select an existing line in the list.",
 			"Линии нет. Нажмите «Новая линия» или выберите существующую в списке."));
 	}
-	new_line_button_->setStyleSheet(has_line ? QString() : goButtonStyle());
+	ArtistStyle::setAction(new_line_button_, has_line ? "normal" : "primary");
 	// A line drawn as a curve has its points; a line of poles of the world - its poles.
 	const bool curve = builder_->isCurveLine();
 	const bool link = has_line && !curve;
@@ -2035,7 +1989,7 @@ void WireBuilderPage::refresh()
 		: uiText("Add Poles", "Добавить столбы"));
 	add_poles_button_->setVisible(link);
 	// Green while the poles of the world are being connected (clicked one after another).
-	new_link_button_->setStyleSheet(link && builder_->isAddingPoles() ? goButtonStyle() : QString());
+	ArtistStyle::setAction(new_link_button_, link && builder_->isAddingPoles() ? "primary" : "normal");
 	point_row_->setVisible(!link);
 	link_row_->setVisible(link);
 	// A line of the poles of the world has only its attach points here.
@@ -2079,9 +2033,6 @@ void WireBuilderPage::refresh()
 	clone_line_button_->setEnabled(has_line);
 	remove_curve_button_->setEnabled(has_line);
 	remove_line_button_->setEnabled(has_line);
-	const Unigine::NodePtr parent = builder_->getParentNode();
-	parent_label_->setText(parent ? QString::fromUtf8(parent->getName()) : uiText("World root", "Корень мира"));
-	parent_clear_button_->setEnabled(bool(parent));
 
 	const QVector<WireSpan> &wires = builder_->getWires();
 	stats_label_->setText(uiText("%1 wires, %2 triangles.", "Проводов: %1, треугольников: %2.")
@@ -2092,14 +2043,16 @@ void WireBuilderPage::refresh()
 	refresh_lines();
 
 	QString status;
-	if (has_line && builder_->isAddingPoles())
+	if (has_line && !builder_->getRebuildError().isEmpty())
+		status = builder_->getRebuildError();
+	else if (has_line && builder_->isAddingPoles())
 	{
 		status = uiText("Click the poles in the viewport one after another; Esc - done.",
 			"Кликайте по столбам во вьюпорте один за другим; Esc - готово.");
 	} else if (has_line && builder_->isAddingPoints())
 	{
-		status = uiText("Click the ground where the poles stand, one after another; Ctrl + click - a corner; Esc - done.",
-			"Кликайте по земле там, где стоят столбы, одну точку за другой; Ctrl + клик - угол; Esc - готово.");
+		status = uiText("Click the ground to add a corner point and pole. Ctrl + click adds a smooth point. Esc to finish.",
+			"Клик по земле ставит угловую точку и столб. Ctrl + клик ставит плавную точку. Esc — закончить.");
 	} else if (has_line && builder_->getNumPoles() < 2)
 		status = uiText("The line needs at least two poles.", "Линии нужно минимум два столба.");
 	else if (has_line && builder_->hasPolesWithoutPoints())
@@ -2107,8 +2060,6 @@ void WireBuilderPage::refresh()
 		status = uiText("Some poles have no attach points (wire_1, wire_2...): their wires go from their bottom.",
 			"У некоторых столбов нет точек крепления (wire_1, wire_2...): провода от них идут от основания.");
 	}
-	else if (has_line && !builder_->getRebuildError().isEmpty())
-		status = builder_->getRebuildError();
 	else if (has_line && !builder_->getMeshError().isEmpty())
 		status = builder_->getMeshError();
 	else if (has_line && wires.isEmpty())

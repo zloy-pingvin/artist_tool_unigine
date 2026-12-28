@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BakeCore.h"
+#include "PreviewVisibility.h"
 
 #include <UnigineEvent.h>
 
@@ -37,6 +38,7 @@ class BakerWindow : public QWidget
 public:
 	explicit BakerWindow(QWidget *parent = nullptr);
 	~BakerWindow() override;
+	static QStringList groupByName(const BakeCore::BakeGroup &parts, std::vector<BakeCore::BakeGroup> &groups);
 
 	// The rarely touched switches of the bake, for the Debug tab of Artist Tool.
 	QWidget *takeDebugControls();
@@ -67,10 +69,10 @@ private:
 	void addSlotNodes(bool high, const std::vector<int> &rootIds);
 	void clearSlot(bool high);
 	void updateSlotLabels();
-	void setSlotHidden(bool high, bool hidden);
-	// The nodes Hide turned off (they were on), by slot: Show turns on just these.
-	std::vector<int> highSwitchedOff_;
-	std::vector<int> lowSwitchedOff_;
+	QPushButton *makeHideButton();
+	void hideForFrame();
+	ArtistTool::PreviewVisibility preview_;
+	std::vector<Unigine::NodePtr> decalNodes_; // includes decals inside node references
 	std::vector<int> decodeNodeDrop(const QMimeData *mime) const;
 	void refreshMeshTree();
 	void updateSuggestedName();
@@ -79,6 +81,7 @@ private:
 	void renumberGroups();
 	void updateModelsMode();
 	int firstLowId() const;
+	void beginSkewPaint(const Unigine::NodePtr &root, const Unigine::String &path);
 	void setUiLocked(bool locked);
 	// UI language follows the editor translation settings: tr2 = labels and
 	// status texts, tip2 = tooltips (translated even in "tooltips only" mode)
@@ -86,6 +89,7 @@ private:
 	QString tip2(const char *ru, const char *en) const;
 	void saveSettings() const;
 	void restoreSettings();
+	struct Operation;
 	void runBake();
 	void abortCapture(const QString &reason);
 	// The captures did not happen: stops the bake with an error, nothing is written.
@@ -94,8 +98,6 @@ private:
 	// out of focus: background update is on while they are made, then back as it was.
 	void keep_engine_running(bool keep);
 	int backgroundUpdateBefore_ = -1; // what was changed; -1 = nothing is
-	// Turns the nodes Hide turned off on or off again, without forgetting them.
-	void put_hidden_nodes(bool enabled);
 
 	void performCaptures();
 
@@ -184,20 +186,6 @@ private:
 	// by their size; a part that follows the global value gets its own, starting from it.
 	void nudgeCage(float direction, float seconds);
 	void resetAllPartCage();
-	// Visits the gathered decals by WALKING the high-poly hierarchy instead of
-	// looking them up by id: decals nested inside a Node Reference are not
-	// reachable through World::getNodeByID, which is why the bake walks the tree
-	// too. Only nodes already listed in decalIds_ are reported.
-	// The second argument is the Node Reference the decal lives inside, or null
-	// when it sits in the world directly — the engine renders a reference's
-	// content regardless of the inner node's own enabled flag, so hiding such a
-	// decal means toggling the reference.
-	void forEachHighDecal(
-		const std::function<void(const Unigine::NodePtr &, const Unigine::NodePtr &)> &fn) const;
-	// Every node of the high-poly hierarchy, descending into Node Reference
-	// contents (which World::getNodeByID cannot reach).
-	void forEachHighHierarchyNode(const std::function<void(const Unigine::NodePtr &)> &fn) const;
-
 	// how many high-poly surfaces a bake would capture with the current selection
 	int estimateCaptureSurfaces() const;
 	// What the capture-size decision was based on, for the label under the window
@@ -227,7 +215,7 @@ private:
 	// nodes are gone, nothing is done with them any more (the work is cancelled).
 	bool worldChanged_ = false;
 	Unigine::EventConnections worldConns_;
-	// runBake() is running: the window stays busy after the UI is unlocked.
+	// A synchronous bake, import or cage probe may be on the stack under a Qt event loop.
 	bool finishing_ = false;
 	bool uiLocked_ = false;
 	// stop() was called or the window is being destroyed: see update_cage_preview().
@@ -259,8 +247,6 @@ private:
 	int drainTicks_ = 0;
 	void update_busy();
 	void drain_transfers();
-	bool ruUi_ = false;   // labels/status in Russian
-	bool ruTips_ = false; // tooltips in Russian
 
 	QLabel *highLabel_ = nullptr;
 	QLabel *lowLabel_ = nullptr;

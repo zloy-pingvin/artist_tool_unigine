@@ -9,6 +9,7 @@
 #include <editor/UnigineUndo.h>
 
 #include <UnigineNodes.h>
+#include <UniginePlayers.h>
 #include <UnigineVisualizer.h>
 #include <UnigineWorld.h>
 
@@ -22,7 +23,9 @@
 #include <QVariant>
 #include <QWidget>
 
+#include <algorithm>
 #include <cmath>
+#include <optional>
 
 using namespace Unigine;
 using ::UnigineEditor::Selection;
@@ -35,7 +38,6 @@ const char CURVE_PATH_NODE_NAME[] = "path";
 const char CURVE_POINT_NODE_NAME[] = "path_point_%1";
 const char CURVE_CORNER_DATA[] = "artist_tool_corner";
 const char CURVE_OFF_GROUND_DATA[] = "artist_tool_off_ground";
-const char CURVE_WIDTH_DATA[] = "artist_tool_width";
 
 namespace
 {
@@ -81,6 +83,7 @@ const float POINT_FULL_SIZE_DISTANCE = 5.0f;
 const float POINT_DISTANCE_FALLOFF = 0.2f;
 const float POINT_MIN_SCREEN_SCALE = 0.35f;
 
+const Math::vec4 SELECTED_POINT_COLOR(1.0f, 0.55f, 0.1f, 1.0f);
 const float POINT_PICK_SCALE = 3.6f;
 // A selected point carries the manipulator of the editor. Its zone is barely larger
 // than its sphere, so the arrows of the manipulator stay with the editor.
@@ -397,7 +400,7 @@ CurveEditor::~CurveEditor()
 {
 	on_changed = nullptr;
 	on_message = nullptr;
-	reset();
+	cancelDrag();
 	setAddingPoints(false);
 }
 
@@ -419,6 +422,7 @@ void CurveEditor::recoverManipulators()
 
 void CurveEditor::setAddingPoints(bool adding)
 {
+	if (adding_points_ != adding) last_press_split_ = false;
 	adding_points_ = adding;
 	update_manipulators();
 }
@@ -449,10 +453,23 @@ CurvePoints CurveEditor::getPoints() const
 	return CurvePoints::collect(getPathNode(), closed_);
 }
 
+bool CurveEditor::cancelDrag()
+{
+	// A newly added point is already owned by its CreateNodesAction. Only the
+	// in-progress move of a pre-existing point is still uncommitted.
+	const bool moved = drag_point_ && !drag_point_.isDeleted() && !drag_is_new_
+		&& drag_point_->getWorldTransform() != drag_start_transform_;
+	if (moved) drag_point_->setWorldTransform(drag_start_transform_);
+	drag_point_ = NodePtr();
+	reset();
+	return moved;
+}
+
 void CurveEditor::reset()
 {
 	end_drag();
 	pending_selection_ = NodePtr();
+	last_press_split_ = false;
 	click_taken_ = false;
 	swallow_release_ = false;
 }
@@ -518,77 +535,52 @@ void CurveEditor::setSelectedPointsFlag(const char *data, bool on)
 	notify_changed();
 }
 
-bool CurveEditor::canSubdivide() const
+QVector<int> CurveEditor::selected_spans(bool pair_only) const
 {
 	const NodePtr path = getPathNode();
-	const Vector<NodePtr> selected = getSelectedPoints();
-	if (!path || selected.size() < 2)
-		return false;
+	const auto *selector = Selection::getSelectorNodes();
+	if (!path || !selector || (pair_only && selector->getNodes().size() != 2)) return {};
 
-	const int count = path->getNumChildren();
-	const int spans = CurvePoints::collect(path, closed_).spans();
-	for (int i = 0; i < spans; ++i)
+	QVector<int> indices;
+	for (const auto &point : selector->getNodes())
 	{
-		const int a = path->getChild(i)->getID();
-		const int b = path->getChild((i + 1) % count)->getID();
-		bool a_selected = false;
-		bool b_selected = false;
-		for (const NodePtr &point : selected)
-		{
-			a_selected = a_selected || point->getID() == a;
-			b_selected = b_selected || point->getID() == b;
-		}
-		if (a_selected && b_selected)
-			return true;
+		const int index = path->getChildIndex(point);
+		if (index >= 0) indices.append(index);
 	}
-	return false;
+	if (indices.size() < 2) return {};
+	std::sort(indices.begin(), indices.end());
+
+	QVector<int> spans;
+	for (int i = 1; i < indices.size(); ++i)
+		if (indices[i] == indices[i - 1] + 1) spans.append(indices[i - 1]);
+	const int count = path->getNumChildren();
+	if (closed_ && count > 2 && indices.first() == 0 && indices.last() == count - 1)
+		spans.append(count - 1);
+	return spans;
+}
+
+bool CurveEditor::canSubdivide() const
+{
+	return !selected_spans(false).isEmpty();
 }
 
 void CurveEditor::subdivide()
 {
-	const NodePtr path = getPathNode();
-	if (!path)
-		return;
-
-	const CurvePoints points = CurvePoints::collect(path, closed_);
-	const int count = points.count();
-	const Vector<NodePtr> selected = getSelectedPoints();
-	const auto is_selected = [&](int index) {
-		const int id = path->getChild(index)->getID();
-		for (const NodePtr &point : selected)
-		{
-			if (point->getID() == id)
-				return true;
-		}
-		return false;
-	};
-
-	// The spans to split, found before any point is added.
-	QVector<int> spans;
-	for (int i = 0; i < points.spans(); ++i)
-	{
-		if (is_selected(i) && is_selected((i + 1) % count))
-			spans.append(i);
-	}
+	const auto spans = selected_spans(false);
 	if (spans.isEmpty())
 	{
 		report(MSG_WARNING, uiText("Select two neighbouring points of the path to put a point between them.", "Выделите две соседние точки кривой, чтобы поставить точку между ними."));
 		return;
 	}
 
-	// The width of a point as a road reads it: none - 1.
-	const auto width_of = [](const NodePtr &point, bool *set) {
-		const char *data = point->getData(CURVE_WIDTH_DATA);
-		bool ok = false;
-		const double width = QByteArray(data ? data : "").toDouble(&ok);
-		*set = *set || ok;
-		return ok ? width : 1.0;
-	};
+	split_spans(getPoints(), spans);
+}
 
-	// From the end, so that the indices of the spans that are still to be split stay.
-	// The new point is halfway between its neighbours in what they have too - the
-	// width and the roll of a road; it is off the ground if one of them is, so that the
-	// road keeps to the curve where it did.
+void CurveEditor::split_spans(const CurvePoints &points, const QVector<int> &spans)
+{
+	const NodePtr path = getPathNode();
+	const int count = points.count();
+	// Split from the end so the remaining span indices stay valid.
 	Vector<NodePtr> created;
 	for (int k = int(spans.size()) - 1; k >= 0; --k)
 	{
@@ -600,6 +592,8 @@ void CurveEditor::subdivide()
 		point->setName(QString::fromUtf8(CURVE_POINT_NODE_NAME).arg(count + int(created.size())).toUtf8().constData());
 		point->setWorldParent(path);
 		path->setChildIndex(point, span + 1);
+		if (default_corner_)
+			point->setData(CURVE_CORNER_DATA, "1");
 		const Math::Vec3 position = points.spanPoint(span, 0.5);
 		const double roll = (points.rolls[span] + points.rolls[next]) * 0.5;
 		if (std::abs(roll) > 1e-6)
@@ -608,10 +602,6 @@ void CurveEditor::subdivide()
 			point->setWorldTransform(Math::translate(position) * Math::Mat4(curvePointBasis(forward, roll)));
 		} else
 			point->setWorldPosition(position);
-		bool has_width = false;
-		const double width = (width_of(a, &has_width) + width_of(b, &has_width)) * 0.5;
-		if (has_width)
-			point->setData(CURVE_WIDTH_DATA, QByteArray::number(width, 'g', 6).constData());
 		if (points.off_ground[span] || points.off_ground[next])
 			point->setData(CURVE_OFF_GROUND_DATA, "1");
 		// What the point the span starts at sets for it, for both its halves.
@@ -622,6 +612,7 @@ void CurveEditor::subdivide()
 		}
 		point->setShowInEditorEnabledRecursive(true);
 		point->setSaveToWorldEnabledRecursive(true);
+		if (on_subdivide) on_subdivide(a, b, point);
 		created.append(point);
 	}
 	// The new points keep their places between the old ones after Ctrl+Z and Ctrl+Y too.
@@ -631,6 +622,8 @@ void CurveEditor::subdivide()
 	::UnigineEditor::Undo::begin();
 	::UnigineEditor::Undo::apply(new ::UnigineEditor::CreateNodesAction(created));
 	::UnigineEditor::Undo::apply(order);
+	if (select_new_points_)
+		::UnigineEditor::SelectionAction::applySelection(new SelectorNodes(created));
 	::UnigineEditor::Undo::commit();
 
 	report(MSG_INFO, QString());
@@ -638,7 +631,7 @@ void CurveEditor::subdivide()
 }
 
 // The point of the curve the world ray p0 -> p1 goes through, the closest one.
-NodePtr CurveEditor::pick_point(const Math::Vec3 &p0, const Math::Vec3 &p1) const
+NodePtr CurveEditor::pick_point(const Math::Vec3 &p0, const Math::Vec3 &p1, bool exact) const
 {
 	const NodePtr path = getPathNode();
 	if (!path)
@@ -675,7 +668,7 @@ NodePtr CurveEditor::pick_point(const Math::Vec3 &p0, const Math::Vec3 &p1) cons
 			if (selected_point->getID() == point->getID())
 				pick_scale = POINT_SELECTED_PICK_SCALE;
 		}
-		const double radius = double(curvePointRadius(position) * pick_scale);
+		const double radius = double(curvePointRadius(position) * (exact ? 1.0f : pick_scale));
 		const double miss = double(Math::length(position - closest)) / radius;
 		if (miss > 1.0)
 			continue;
@@ -686,6 +679,168 @@ NodePtr CurveEditor::pick_point(const Math::Vec3 &p0, const Math::Vec3 &p1) cons
 		}
 	}
 	return picked;
+}
+
+// Measure against the visible curve in viewport pixels. The cursor chooses
+// a span, not the parameter of its new point: Subdivide always uses t = 0.5.
+int CurveEditor::pick_span(QWidget *viewport, const QPointF &mouse, const CurvePolyline &curve, int steps) const
+{
+	if (steps <= 0 || curve.samples.size() <= steps) return -1;
+	const auto window = matchViewport(viewport);
+	const auto player = window ? window->getPlayer() : PlayerPtr();
+	if (!player) return -1;
+	const int width = window->getWidth(), height = window->getHeight();
+	if (width <= 0 || height <= 0) return -1;
+	const QPointF cursor = viewportScenePosition(viewport, mouse);
+	const auto project = [&](const Math::Vec3 &p, QPointF &screen) {
+		int x, y;
+		if (!player->getScreenPosition(x, y, p, width, height)) return false;
+		screen = QPointF(x, y);
+		return true;
+	};
+
+	const double radius = qBound(8.0, height * 0.012, 18.0);
+	double best = radius * radius;
+	int span = -1;
+	QPointF previous;
+	bool visible = project(curve.samples.first(), previous);
+	for (int i = 1; i < curve.samples.size(); ++i)
+	{
+		QPointF next;
+		const bool front = project(curve.samples[i], next);
+		if (front && visible)
+		{
+			const QPointF segment = next - previous;
+			const double length2 = QPointF::dotProduct(segment, segment);
+			if (length2 > 0.0)
+			{
+				const QPointF offset = cursor - previous;
+				const double t = qBound(0.0, QPointF::dotProduct(offset, segment) / length2, 1.0);
+				const QPointF delta = offset - segment * t;
+				const double miss = QPointF::dotProduct(delta, delta);
+				if (miss < best)
+				{
+					best = miss;
+					span = (i - 1) / steps;
+				}
+			}
+		}
+		previous = next;
+		visible = front;
+	}
+	// Never take a click for a point the user cannot see.
+	QPointF midpoint;
+	if (span < 0 || !project(curve.samples[span * steps + steps / 2], midpoint)
+		|| midpoint.x() < 0 || midpoint.x() >= width || midpoint.y() < 0 || midpoint.y() >= height)
+		return -1;
+	return span;
+}
+
+namespace
+{
+// Use the same oriented disc for drawing and picking. The centre always
+// lies on the curve, even if the generated road has a side offset.
+struct SubdivideMarker
+{
+	Math::Vec3 position, axis_x, axis_y;
+	Math::Scalar reach, radius;
+
+	SubdivideMarker(const CurvePolyline &curve, int span, int steps, const QVector<Math::vec3> &normals)
+	{
+		const int mid = span * steps + steps / 2;
+		position = curve.samples[mid];
+		const auto tangent = unitOrZero(curve.samples[mid + 1] - curve.samples[mid - 1]);
+		const Math::Vec3 normal(normals.value(span, Math::vec3(0.0f, 0.0f, 1.0f)));
+		axis_x = unitOrZero(Math::cross(tangent, normal));
+		axis_y = unitOrZero(Math::cross(normal, axis_x));
+		if (Math::length2(axis_x) < 0.5)
+		{
+			axis_x = Math::Vec3(1.0, 0.0, 0.0);
+			axis_y = Math::Vec3(0.0, 1.0, 0.0);
+		}
+		reach = 2 * curvePointRadius(position);
+		radius = reach * Math::Scalar(1.3);
+	}
+
+	bool hit(const Math::Vec3 &p0, const Math::Vec3 &p1) const
+	{
+		const auto ray = p1 - p0;
+		const auto normal = Math::cross(axis_x, axis_y);
+		const auto denom = Math::dot(ray, normal);
+		if (std::abs(denom) < 1e-9) return false;
+		const auto t = Math::dot(position - p0, normal) / denom;
+		return t >= 0 && t <= 1 && Math::length2((p0 - position) + ray * t) <= radius * radius;
+	}
+
+	void draw() const;
+};
+
+void SubdivideMarker::draw() const
+{
+	auto right = axis_x;
+	auto forward = axis_y;
+	// Full arm span = twice the diameter of a regular control point.
+	const Math::Scalar half_width = reach * Math::Scalar(0.16);
+	const auto bar = [&](const Math::Vec3 &u, const Math::Vec3 &v) {
+		Visualizer::renderQuad3D(position - u - v, position + u - v,
+			position + u + v, position - u + v, SELECTED_POINT_COLOR, 0.0f, false);
+	};
+	bar(right * reach, forward * half_width);
+	bar(right * half_width, forward * reach);
+
+	// Visualizer sorts triangles by depth. Fill only the area outside the
+	// plus so neither colour can cover the other as the camera moves.
+	const Math::vec4 blue(0.12f, 0.62f, 1.0f, 1.0f);
+	const Math::Scalar cap = std::sqrt(radius * radius - half_width * half_width);
+	const double start = std::asin(double(half_width / radius));
+	const double step = (std::acos(0.0) - 2.0 * start) / 8.0;
+	for (int quadrant = 0; quadrant < 4; ++quadrant)
+	{
+		// Cap one arm, then fan from the inside corner to the next arm.
+		const auto end = position + right * reach;
+		const auto rim = position + right * cap;
+		const auto side = forward * half_width;
+		Visualizer::renderQuad3D(end - side, rim - side, rim + side, end + side, blue, 0.0f, false);
+		const auto corner = position + (right + forward) * half_width;
+		auto previous = rim + side;
+		for (int i = 1; i <= 8; ++i)
+		{
+			const double angle = start + i * step;
+			const auto next = position + right * Math::Scalar(radius * std::cos(angle))
+				+ forward * Math::Scalar(radius * std::sin(angle));
+			Visualizer::renderTriangle3D(corner, previous, next, blue, 0.0f, false);
+			previous = next;
+		}
+		const auto old_right = right;
+		right = forward;
+		forward = -old_right;
+	}
+}
+
+} // namespace
+
+void CurveEditor::drawSubdividePreview(const CurvePolyline &curve, int steps,
+	const QVector<Math::vec3> &midpoint_normals) const
+{
+	if (steps < 2 || curve.samples.size() <= steps || click_taken_ || drag_point_) return;
+	const int selected = selected_spans(true).value(0, -1);
+	std::optional<SubdivideMarker> marker;
+	if (selected >= 0 && selected < (curve.samples.size() - 1) / steps)
+		marker.emplace(curve, selected, steps, midpoint_normals).draw();
+
+	if (!adding_points_ || QApplication::mouseButtons() != Qt::NoButton
+		|| QApplication::keyboardModifiers() != Qt::NoModifier
+		|| QApplication::activePopupWidget() || QApplication::activeModalWidget()) return;
+	const QPoint global = QCursor::pos();
+	QWidget *viewport = findViewportWidget(QApplication::widgetAt(global));
+	if (!viewport) return;
+	const QPointF mouse = viewport->mapFromGlobal(QPointF(global));
+	const int span = pick_span(viewport, mouse, curve, steps);
+	if (span < 0 || span == selected) return;
+	Math::Vec3 p0, p1;
+	if (!screenRay(viewport, mouse, p0, p1) || pick_point(p0, p1)) return;
+	if (marker && marker->hit(p0, p1)) return;
+	SubdivideMarker(curve, span, steps, midpoint_normals).draw();
 }
 
 // Adds a point at the end of the curve, whatever is selected: drawing only continues
@@ -705,7 +860,14 @@ NodePtr CurveEditor::add_point(const Math::Vec3 &position, bool corner)
 		point->setData(CURVE_CORNER_DATA, "1");
 	point->setShowInEditorEnabledRecursive(true);
 	point->setSaveToWorldEnabledRecursive(true);
+	if (select_new_points_)
+		::UnigineEditor::Undo::begin();
 	::UnigineEditor::Undo::apply(new ::UnigineEditor::CreateNodesAction(point));
+	if (select_new_points_)
+	{
+		select_point(point, false);
+		::UnigineEditor::Undo::commit();
+	}
 	return point;
 }
 
@@ -841,7 +1003,8 @@ bool CurveEditor::is_point_selected(const NodePtr &point) const
 	return false;
 }
 
-bool CurveEditor::handleEvent(QObject *watched, QEvent *event)
+bool CurveEditor::handleEvent(QObject *watched, QEvent *event, int split_steps,
+	const QVector<Math::vec3> &midpoint_normals)
 {
 	if (!getPathNode())
 		return false;
@@ -854,6 +1017,17 @@ bool CurveEditor::handleEvent(QObject *watched, QEvent *event)
 			const QMouseEvent *mouse = static_cast<QMouseEvent *>(event);
 			if (mouse->button() != Qt::LeftButton)
 				break;
+
+			// Qt delivers the second press as a double click. The first press
+			// already split the span, possibly far from the cursor.
+			const bool after_split = last_press_split_;
+			last_press_split_ = false;
+			if (after_split && event->type() == QEvent::MouseButtonDblClick
+				&& split_steps > 0 && findViewportWidget(watched))
+			{
+				click_taken_ = swallow_release_ = true;
+				return true;
+			}
 
 			// A press that is not taken below goes to the editor with its release -
 			// whatever the reason it is not taken for.
@@ -872,6 +1046,24 @@ bool CurveEditor::handleEvent(QObject *watched, QEvent *event)
 			if (!screenRay(viewport, viewport->mapFromGlobal(mouse->globalPosition()), p0, p1))
 				break;
 
+			// A selected pair has a clickable midpoint in either mode. Only
+			// Add Points also accepts a click elsewhere along a span.
+			const bool plain = split_steps >= 2 && event->type() == QEvent::MouseButtonPress
+				&& mouse->modifiers() == Qt::NoModifier && mouse->buttons() == Qt::LeftButton
+				&& !QApplication::activePopupWidget() && !QApplication::activeModalWidget();
+			const int selected = plain ? selected_spans(true).value(0, -1) : -1;
+			CurvePoints points;
+			CurvePolyline curve;
+			int split = -1;
+			if (plain && (selected >= 0 || adding_points_))
+			{
+				points = getPoints();
+				curve = buildPolyline(points, split_steps);
+				if (selected >= 0 && selected < points.spans()
+					&& SubdivideMarker(curve, selected, split_steps, midpoint_normals).hit(p0, p1))
+					split = selected;
+			}
+
 			// While Snap to Surface of the editor is on, moving nodes over the surfaces
 			// is the editor's job and the tool keeps out of it: taking the clicks on a
 			// point away from the editor then breaks its snap (it does not let go of
@@ -881,7 +1073,9 @@ bool CurveEditor::handleEvent(QObject *watched, QEvent *event)
 			// A click on a point selects it; Ctrl or Shift add it to the selection.
 			// Holding the button drags the point over the surfaces (over the empty
 			// space - at its own height), selected or not.
-			if (NodePtr point = pick_point(p0, p1))
+			// A real point wins over a marker, but its enlarged hit zone must
+			// not swallow the plus on short spans.
+			if (NodePtr point = pick_point(p0, p1, split >= 0))
 			{
 				const bool add_to_selection = mouse->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier);
 				const bool already_selected = !add_to_selection && is_point_selected(point);
@@ -908,11 +1102,18 @@ bool CurveEditor::handleEvent(QObject *watched, QEvent *event)
 				return true;
 			}
 
-			// Anything else is the editor's own click, unless points are being added.
+			if (split < 0 && adding_points_ && plain)
+				split = pick_span(viewport, viewport->mapFromGlobal(mouse->globalPosition()), curve, split_steps);
+			if (split >= 0)
+			{
+				click_taken_ = swallow_release_ = last_press_split_ = true;
+				split_spans(points, {split});
+				return true;
+			}
 			if (!adding_points_)
 				break;
 
-			// Ctrl makes the new point a corner right away.
+			const bool corner = default_corner_ != mouse->modifiers().testFlag(Qt::ControlModifier);
 			Vector<NodePtr> ignore;
 			ignore.append(root_);
 			if (look_through_)
@@ -935,10 +1136,8 @@ bool CurveEditor::handleEvent(QObject *watched, QEvent *event)
 				// from the viewport and easy to miss.
 				QToolTip::showText(mouse->globalPosition().toPoint(),
 					QString::fromUtf8("<span style=\"color:#ff6b6b;\">%1</span>").arg(warning.toHtmlEscaped()), viewport);
-			} else if (NodePtr point = add_point(hit.point, mouse->modifiers() & Qt::ControlModifier))
+			} else if (NodePtr point = add_point(hit.point, corner))
 			{
-				// The new point is not selected: it is the last one and is drawn green,
-				// the point the next one continues from.
 				if (!editor_snap)
 					begin_drag(point, true);
 				report(MSG_INFO, QString());
@@ -1002,11 +1201,11 @@ void CurveEditor::drawPoints() const
 		for (const NodePtr &selected_point : selected)
 		{
 			if (selected_point->getID() == point->getID())
-				color = Math::vec4(1.0f, 0.55f, 0.1f, 1.0f);
+				color = SELECTED_POINT_COLOR;
 		}
 		// The point picked by the click that is still held is about to be selected.
 		if (has_pending && pending_selection_->getID() == point->getID())
-			color = Math::vec4(1.0f, 0.55f, 0.1f, 1.0f);
+			color = SELECTED_POINT_COLOR;
 
 		Visualizer::renderSolidSphere(curvePointRadius(position), Math::translate(position), color, 0.0f, false);
 	}

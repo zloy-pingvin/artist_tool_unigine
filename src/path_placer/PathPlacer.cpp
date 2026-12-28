@@ -1,4 +1,5 @@
 #include "PathPlacer.h"
+#include "CurveParent.h"
 #include "UiHelpers.h"
 #include "Localization.h"
 #include "NodeData.h"
@@ -15,6 +16,7 @@
 #include <UnigineNodes.h>
 #include <UnigineRender.h>
 #include <UnigineWorld.h>
+#include <UnigineWorlds.h>
 
 #include <QApplication>
 #include <QJsonArray>
@@ -73,7 +75,7 @@ int rearrange_steps_undone = 0;
 bool rearrange_step_replayed = false;
 
 // Goes last into a step that moves the objects: it tells the tool of the undo and the redo.
-class RearrangeStepAction final : public ::UnigineEditor::Action
+class RearrangeStepAction final : public TrackedEditorAction
 {
 public:
 	~RearrangeStepAction() override
@@ -98,8 +100,6 @@ public:
 
 private:
 	bool undone_{false};
-	// Keeps the step among those of the plugin, see releaseUndoActions().
-	SetNodeDataAction counted_;
 };
 
 // The step of the objects: the scales they remember and their new places. The objects stand
@@ -154,10 +154,45 @@ void keep_roles_in_order(QVector<PathPatternItem> &pattern)
 const double SNAP_UP = 5.0;
 const double SNAP_DOWN = 100.0;
 
-// A path root is any node that has both a "path" and an "objects" child.
+// The old examples use a WorldExpression with two optional defines and an
+// include. Do not remove a custom script that also includes the old helper.
+NodePtr old_script_node(const NodePtr &root)
+{
+	if (!root || root.isDeleted()) return {};
+	for (int i = 0; i < root->getNumChildren(); ++i)
+	{
+		const NodePtr child = root->getChild(i);
+		if (child->getType() != Node::WORLD_EXPRESSION || child->getNumChildren()) continue;
+		const auto expression = checked_ptr_cast<WorldExpression>(child);
+		const QByteArray file(expression->getExpressionName());
+		if (!file.isEmpty())
+		{
+			if (file == "expressions/put_objects_along_path.usc") return child;
+			continue;
+		}
+		bool included = false;
+		for (QByteArray line : QByteArray(expression->getExpression()).split('\n'))
+		{
+			line = line.trimmed();
+			if (line.isEmpty() || line.startsWith("//") || line == "{" || line == "}"
+				|| line == "#define USE_NEG_Y_AS_FORWARD" || line == "#define USE_SKEW") continue;
+			if (!included && line == "#include <expressions/put_objects_along_path.usc>")
+				included = true;
+			else
+			{
+				included = false;
+				break;
+			}
+		}
+		if (included) return child;
+	}
+	return {};
+}
+
 bool is_path_root(const NodePtr &node)
 {
-	return node->findChild(CURVE_PATH_NODE_NAME) >= 0 && node->findChild(OBJECTS_NODE_NAME) >= 0;
+	return node->findChild(CURVE_PATH_NODE_NAME) >= 0 && node->findChild(OBJECTS_NODE_NAME) >= 0
+		&& (node->hasData(SETTINGS_DATA) || old_script_node(node));
 }
 
 // The root of the path the node is a part of.
@@ -253,6 +288,8 @@ bool advance(const QVector<Math::Vec3> &samples, Cursor &cursor, double distance
 
 } // namespace
 
+const CurveParent PathPlacer::curveParent{"artist_tool_path_placer_parent",find_path_root};
+
 PathPlacer::PathPlacer(QObject *parent)
 	: QObject(parent)
 {
@@ -277,6 +314,8 @@ void PathPlacer::shutdown()
 	// shut down - a step pushed while it shuts down crashes the editor. The same goes for
 	// the step of what the live update has just moved.
 	discard_if_empty_ = false;
+	if (editor_.cancelDrag() && !live_before_.isEmpty() && hasPath())
+		arrange(false, false);
 	live_before_.clear();
 	setActive(false);
 }
@@ -415,7 +454,7 @@ int PathPlacer::getPathId() const
 
 bool PathPlacer::hasPath() const
 {
-	return isNodeAlive(root_) && path_node() && objects_node();
+	return isNodeAlive(root_) && is_path_root(root_);
 }
 
 QString PathPlacer::getPathName() const
@@ -445,51 +484,18 @@ NodePtr PathPlacer::objects_node() const
 	return root_ && !root_.isDeleted() ? findChildNode(root_, OBJECTS_NODE_NAME) : NodePtr();
 }
 
-NodePtr PathPlacer::old_script_node() const
-{
-	if (!root_ || root_.isDeleted())
-		return NodePtr();
-
-	for (int i = 0, num = root_->getNumChildren(); i < num; ++i)
-	{
-		NodePtr child = root_->getChild(i);
-		if (child->getType() == Node::WORLD_EXPRESSION)
-			return child;
-	}
-	return NodePtr();
-}
-
 bool PathPlacer::hasOldScript() const
 {
-	return bool(old_script_node());
+	return bool(old_script_node(root_));
 }
 
 void PathPlacer::removeOldScript()
 {
-	if (NodePtr script = old_script_node())
+	if (NodePtr script = old_script_node(root_))
 	{
 		::UnigineEditor::Undo::apply(new ::UnigineEditor::RemoveNodesAction(script));
 		notify_changed();
 	}
-}
-
-bool PathPlacer::setParentNode(const NodePtr &node)
-{
-	if (node && find_path_root(node))
-	{
-		report(MSG_WARNING, uiText("A part of a path can not be the parent of paths: select another node.",
-			"Часть кривой не может быть родителем кривых: выделите другую ноду."));
-		return false;
-	}
-	parent_ = node;
-	report(MSG_INFO, QString());
-	notify_changed();
-	return true;
-}
-
-NodePtr PathPlacer::getParentNode() const
-{
-	return isNodeAlive(parent_) ? parent_ : NodePtr();
 }
 
 void PathPlacer::forget_removed_path(const NodePtr &root)
@@ -540,7 +546,7 @@ bool PathPlacer::clonePath()
 	objects->setName(OBJECTS_NODE_NAME);
 	objects->setWorldParent(root);
 	// Into the parent of the new paths, or next to the path.
-	if (const NodePtr parent = getParentNode() ? getParentNode() : source->getParent())
+	if (const NodePtr parent = curveParent.node(source->getParent()))
 		root->setWorldParent(parent);
 	root->setShowInEditorEnabledRecursive(true);
 	root->setSaveToWorldEnabledRecursive(true);
@@ -584,7 +590,7 @@ bool PathPlacer::removePathCurve()
 		group->setShowInEditorEnabled(true);
 		group->setSaveToWorldEnabled(true);
 		Undo::apply(new CreateNodesAction(group));
-		Undo::apply(new ReparentNodesAction(objects, group));
+		Undo::apply(moveCurveOutput(objects, group));
 	}
 	Undo::apply(new RemoveNodesAction(root));
 	Undo::commit();
@@ -624,7 +630,7 @@ void PathPlacer::createPath()
 	NodeDummyPtr objects = NodeDummy::create();
 	objects->setName(OBJECTS_NODE_NAME);
 	objects->setWorldParent(root);
-	if (const NodePtr parent = getParentNode())
+	if (const NodePtr parent = curveParent.node())
 		root->setWorldParent(parent);
 
 	root->setShowInEditorEnabledRecursive(true);
@@ -734,9 +740,14 @@ void PathPlacer::load_settings()
 	const QJsonObject json = QJsonDocument::fromJson(saved_settings_).object();
 	if (json.isEmpty())
 	{
-		// A path that the tool sees for the first time keeps what is on the page. For
-		// a setup of the old script its step is taken: the X scale of the script node.
-		if (NodePtr script = old_script_node())
+		settings_ = PathSettings{};
+		settings_.ground.look_through = true;
+		editor_.setSurfaceFilter(settings_.ground);
+		if (!saved_settings_.isEmpty())
+			report(MSG_WARNING, uiText("Damaged path settings. Live update is paused.",
+				"Настройки кривой повреждены. Автообновление приостановлено."));
+		// Legacy paths stored the step in the X scale of the script node.
+		if (NodePtr script = old_script_node(root_))
 		{
 			const float step = script->getScale().x;
 			if (step >= MIN_OBJECT_LENGTH)
@@ -744,7 +755,7 @@ void PathPlacer::load_settings()
 		}
 		// The assets are of the path: not those of the path picked before.
 		pattern_.clear();
-		live_update_ = true;
+		live_update_ = saved_settings_.isEmpty();
 		return;
 	}
 
@@ -834,26 +845,7 @@ void PathPlacer::save_settings(bool undoable)
 	}
 	json.insert("pattern", pattern);
 
-	// Which settings change: changes of the same ones made one right after another (a
-	// value dragged in a field) are one step of the undo history, of other ones not.
-	const QJsonObject previous = QJsonDocument::fromJson(saved_settings_).object();
-	QStringList changed;
-	for (auto it = json.constBegin(); it != json.constEnd(); ++it)
-	{
-		if (previous.value(it.key()) != it.value())
-			changed.append(it.key());
-	}
-	changed.sort();
-
-	saved_settings_ = QJsonDocument(json).toJson(QJsonDocument::Compact);
-	if (undoable)
-	{
-		SetNodeDataAction *action = new SetNodeDataAction;
-		action->setMergeKey(changed.join(QLatin1Char(',')));
-		action->set(root_, SETTINGS_DATA, saved_settings_);
-		SetNodeDataAction::push(action);
-	} else
-		root_->setData(SETTINGS_DATA, saved_settings_.constData());
+	SetNodeDataAction::saveSettings(root_, SETTINGS_DATA, json, saved_settings_, undoable);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

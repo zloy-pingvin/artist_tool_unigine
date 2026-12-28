@@ -292,11 +292,15 @@ bool key_held(int key)
 #ifdef _WIN32
 const unsigned int SPI_GETMOUSESPEED_ACTION = 0x0070;
 const unsigned int SPI_SETMOUSESPEED_ACTION = 0x0071;
+#endif
 
+} // namespace
+
+#ifdef _WIN32
 // The pointer speed of Windows (1..20) closest to SLOW_CURSOR of 'speed'. The speeds
 // are not even steps: 1..10 are 1/32, 1/16, 1/8, 2/8 ... 8/8 of the mouse move,
 // 11..20 add 1/4 each.
-int slow_mouse_speed(int speed)
+int MeasureTool::slow_mouse_speed(int speed)
 {
 	const auto factor = [](int s) {
 		static const double low[10] = {1.0 / 32, 1.0 / 16, 1.0 / 8, 2.0 / 8, 3.0 / 8, 4.0 / 8, 5.0 / 8, 6.0 / 8, 7.0 / 8, 1.0};
@@ -313,6 +317,7 @@ int slow_mouse_speed(int speed)
 }
 #endif
 
+namespace {
 // The axis key X, Y or Z: 0, 1, 2; -1 for another key. On Windows the key is also
 // found by its place on the keyboard, so that it works with any keyboard layout.
 int axis_key(const QKeyEvent *key)
@@ -341,6 +346,9 @@ int axis_key(const QKeyEvent *key)
 MeasureTool::MeasureTool(QObject *parent)
 	: QObject(parent)
 {
+	// Measurements also survive a switch to an inactive tab. Keep this
+	// subscription independent of the drawing connection on that tab.
+	World::getEventPreWorldClear().connect(world_connections_, [this](const char *) { clear_world(); });
 	// The engine does not update while the editor is in the background, and the pointer of
 	// Windows must not stay slow in the other programs.
 	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this]() { update_slow_cursor(); });
@@ -471,7 +479,7 @@ void MeasureTool::setLoupe(bool loupe)
 
 void MeasureTool::set_lock(Lock lock, int axis)
 {
-	lock_ = lock;
+	lock_ = lock_ == lock && lock_axis_ == axis ? LOCK_NONE : lock;
 	lock_axis_ = qBound(0, axis, 2);
 	notify_changed();
 }
@@ -573,6 +581,17 @@ void MeasureTool::removeLastPoint()
 	drag_ = PointRef();
 	drag_moving_ = false;
 	notify_changed();
+}
+
+void MeasureTool::clear_world()
+{
+	measuring_ = false;
+	click_taken_ = swallow_release_ = false;
+	tap_key_ = wheel_rest_ = 0;
+	hover_ = press_place_ = SnapPoint();
+	hide_loupe();
+	clear();
+	update_slow_cursor();
 }
 
 void MeasureTool::clear()
@@ -1073,16 +1092,18 @@ bool MeasureTool::wheel_figure_height(QObject *watched, const QWheelEvent *wheel
 	wheel_rest_ += wheel->angleDelta().y();
 	const int steps = wheel_rest_ / 120;
 	wheel_rest_ -= steps * 120;
-	if (steps == 0)
-		return true;
+	if (steps) adjust_figure_height(figure, steps);
+	return true;
+}
 
+void MeasureTool::adjust_figure_height(int figure, int steps)
+{
 	double &height = figure >= 0 ? measurements_[figure].height : figure_height_;
 	height = qBound(FIGURE_MIN_HEIGHT, std::round(height / FIGURE_HEIGHT_STEP + steps) * FIGURE_HEIGHT_STEP,
 		FIGURE_MAX_HEIGHT);
 	if (figure >= 0)
 		selected_ = figure;
 	notify_changed();
-	return true;
 }
 
 void MeasureTool::finish_click()
@@ -1209,10 +1230,7 @@ bool MeasureTool::eventFilter(QObject *watched, QEvent *event)
 				// X / Y / Z - along the axis; with Shift - in the plane without it. The
 				// same key once more frees the point.
 				const Lock lock = key->modifiers() & Qt::ShiftModifier ? LOCK_PLANE : LOCK_AXIS;
-				if (lock_ == lock && lock_axis_ == axis)
-					set_lock(LOCK_NONE, axis);
-				else
-					set_lock(lock, axis);
+				set_lock(lock, axis);
 			}
 			return true;
 		}
@@ -1335,11 +1353,14 @@ void MeasureTool::draw() const
 		const Math::Vec3 &last = measurement.points.last();
 		if (!same_point(last, hover_.point))
 		{
-			Visualizer::renderLine3D(last, hover_.point, PREVIEW_COLOR, 0.0f, false);
 			if (measurement.mode == MODE_DISTANCE)
-				draw_label((last + hover_.point) * Math::Scalar(0.5), format_length(Math::length(hover_.point - last)), LABEL_COLOR);
-			else if (measurement.points.size() >= 2)
-				draw_angle(measurement.points[measurement.points.size() - 2], last, hover_.point, PREVIEW_COLOR);
+				draw_distance(last, hover_.point, true);
+			else
+			{
+				Visualizer::renderLine3D(last, hover_.point, PREVIEW_COLOR, 0.0f, false);
+				if (measurement.points.size() >= 2)
+					draw_angle(measurement.points[measurement.points.size() - 2], last, hover_.point, PREVIEW_COLOR);
+			}
 		}
 	}
 
@@ -1405,10 +1426,7 @@ void MeasureTool::draw_measurement(int index) const
 	} else if (measurement.mode == MODE_DISTANCE)
 	{
 		for (int i = 0; i + 1 < points.size(); ++i)
-		{
-			const double length = double(Math::length(points[i + 1] - points[i]));
-			draw_label((points[i] + points[i + 1]) * Math::Scalar(0.5), format_length(length), LABEL_COLOR);
-		}
+			draw_distance(points[i], points[i+1], false);
 	} else
 	{
 		for (int i = 1; i + 1 < points.size(); ++i)
@@ -1444,7 +1462,24 @@ void MeasureTool::draw_figure(const Math::Vec3 &base, double height, const Math:
 }
 
 // A circle turned to the camera.
-void MeasureTool::draw_ring(const Math::Vec3 &position, float radius, const Math::vec4 &color) const
+void MeasureTool::drawRuler(const Math::Vec3 *start, const Math::Vec3 *cursor)
+{
+	if (start) draw_ring(*start, point_radius(*start), SELECTED_COLOR);
+	if (!cursor) return;
+	const float radius = point_radius(*cursor);
+	draw_ring(*cursor, radius, POINT_COLOR);
+	Visualizer::renderSolidSphere(radius * 0.15f, Math::translate(*cursor), POINT_COLOR, 0.0f, false);
+	if (!start || same_point(*start, *cursor)) return;
+	draw_distance(*start, *cursor, true);
+}
+
+void MeasureTool::draw_distance(const Math::Vec3 &a, const Math::Vec3 &b, bool preview)
+{
+	if (preview) Visualizer::renderLine3D(a, b, PREVIEW_COLOR, 0.0f, false);
+	draw_label((a + b) * Math::Scalar(0.5), format_length(Math::length(b-a)), LABEL_COLOR);
+}
+
+void MeasureTool::draw_ring(const Math::Vec3 &position, float radius, const Math::vec4 &color)
 {
 	Math::vec3 to_camera(viewportCameraPosition() - position);
 	if (Math::length2(to_camera) < 1e-12f)
@@ -1453,7 +1488,7 @@ void MeasureTool::draw_ring(const Math::Vec3 &position, float radius, const Math
 	Visualizer::renderCircle(radius, transform, color, 0.0f, false);
 }
 
-void MeasureTool::draw_label(const Math::Vec3 &position, const QString &text, const Math::vec4 &color) const
+void MeasureTool::draw_label(const Math::Vec3 &position, const QString &text, const Math::vec4 &color)
 {
 	// LABEL_SCALE times the text the Visualizer writes by default (the default size of
 	// the engine GUI).

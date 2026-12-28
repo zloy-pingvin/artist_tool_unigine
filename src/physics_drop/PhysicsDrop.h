@@ -10,6 +10,7 @@
 #include <UnigineObjects.h>
 #include <UniginePhysics.h>
 
+#include <QByteArray>
 #include <QElapsedTimer>
 #include <QHash>
 #include <QMenuBar>
@@ -74,20 +75,25 @@ public:
 		float friction{0.4f};
 		bool show_shapes{true};
 		// Seconds of the fall: what has not settled by then stays where it is at that moment.
-		double max_time{60.0};
+		double max_time{20.0};
 		// The objects do not turn, whatever hits them.
 		bool lock_rotation{false};
+		// How many times faster than in the real world the physics goes, as if its time ran that much
+		// faster: the gravity and the forces of the tool are stronger by its square, the speeds it allows
+		// and how fast a held object follows the mouse by itself. Big rocks fall slowly to the eye, as
+		// real ones do; with only the gravity stronger the push of Drag could not move them.
+		float physics_speed{1.0f};
 		// New objects of a session end up baked into clusters, a cluster per mesh, instead of
 		// staying separate nodes.
 		bool as_clusters{false};
 		// New objects seen less than this, on average from all around and above, are gone on applying:
 		// the pile looks the same with fewer objects. 0 - all stay. See PhysicsVisibility.h.
 		float least_seen{0.0f};
-		// The same for what was in the world before and took part in the session: it is removed from
-		// the world, as a part of the step of the history. Never in a drop.
+		// The same for what was in the world before and took part: it is removed from the world, as a
+		// part of the step of the history.
 		float least_seen_existing{0.0f};
 		// The physics goes on only inside a sphere in front of the camera, in units.
-		float dome_radius{30.0f};
+		float dome_radius{20.0f};
 		bool show_dome{true};
 	};
 
@@ -101,6 +107,8 @@ public:
 	// Objects are added to it and taken from it while it goes, and all it did is one step of
 	// the history at the end. When everything has settled the physics is on pause by itself.
 	bool beginSession(const Options &options);
+	// Options::physics_speed of what goes on now.
+	float physicsSpeed() const { return options_.physics_speed; }
 	// Leaves the objects where they are now, as a step of the history.
 	void finish();
 	// Puts the objects back where they were and removes the new ones.
@@ -172,6 +180,9 @@ public:
 	void setAsClusters(bool as_clusters) { options_.as_clusters = as_clusters; }
 	void setLeastSeen(float least_seen) { options_.least_seen = least_seen; }
 	void setLeastSeenExisting(float least_seen) { options_.least_seen_existing = least_seen; }
+	// The node the pile of new objects goes into; none - the world root.
+	void setPileParent(const Unigine::NodePtr &node) { pile_parent_ = node; }
+	Unigine::NodePtr getPileParent() const;
 	const Options &getOptions() const { return options_; }
 	void setUserPaused(bool paused);
 	bool isUserPaused() const { return user_paused_; }
@@ -195,6 +206,9 @@ protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+#ifdef ARTIST_TOOL_DEV_PAGES
+	friend class Regression;
+#endif
 	// What falls.
 	struct Item
 	{
@@ -279,6 +293,8 @@ private:
 	{
 		Unigine::ObjectPtr object;
 		int surface{0};
+		QByteArray mesh_path;
+		QByteArray surface_name;
 		bool collision{false};
 		int mask{0};
 	};
@@ -286,6 +302,7 @@ private:
 	struct BodyFlags
 	{
 		Unigine::ObjectPtr object;
+		Unigine::BodyPtr body;
 		bool enabled{true};
 		bool immovable{false};
 	};
@@ -338,14 +355,13 @@ private:
 	// What is hardly seen does not stay: the new objects go at once, the others are told for the history.
 	void remove_unseen(const QVector<Unigine::Math::Mat4> &results, Unigine::Vector<Unigine::NodePtr> &existing);
 	// The new objects find their final places, under one node, as nodes or clusters.
-	void commit_new(const QVector<Unigine::Math::Mat4> &results);
+	void commit_new(const QVector<Unigine::Math::Mat4> &results, const Unigine::NodePtr &parent);
 	int make_clusters(const QVector<Unigine::Math::Mat4> &results, const Unigine::NodePtr &group, QVector<bool> &baked);
 	void add_convex(const Unigine::BodyRigidPtr &body, const std::vector<Unigine::Math::vec3> &points, ShapeResult &result);
 	void add_primitive(const Unigine::BodyRigidPtr &body, const PrimitiveFit &fit);
 	void set_up_shape(const Unigine::ShapePtr &shape, float volume) const;
 
 	void hold_other_bodies();
-	void prepare_surroundings();
 	void prepare_object(const Unigine::ObjectPtr &object);
 	void take_area(const Unigine::Math::WorldBoundBox &area);
 	void take_item_area(const Item &item);
@@ -408,6 +424,7 @@ private:
 	double dome_ground_{0.0};
 	double dome_ground_target_{0.0};
 	int num_parked_{0};
+	Unigine::NodePtr pile_parent_;
 	// How many times an object was thrown by the physics and put back, for the log.
 	int jumps_taken_back_{0};
 	// A drop: the manipulator of the editor is off while it goes, to be put back.
@@ -444,6 +461,7 @@ private:
 	int saved_frozen_frames_{0};
 	float saved_penetration_tolerance_{0.0f};
 	float saved_penetration_factor_{0.0f};
+	Unigine::Math::vec3 saved_gravity_{0.0f, 0.0f, -9.8f};
 	bool saved_game_enabled_{false};
 	Unigine::Physics::SHOW_TYPE saved_show_shapes_{Unigine::Physics::SHOW_TYPE_DISABLED};
 	bool visualizer_requested_{false};

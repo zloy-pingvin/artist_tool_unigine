@@ -85,27 +85,41 @@ endif()
 # The sources are in src/, a folder per tool (road, path_placer, measure, ...), the
 # code they share in common/ and core/.
 set(src ${CMAKE_CURRENT_SOURCE_DIR}/src)
-set(source_dirs core common object_placer path_placer road wire measure clutter baker physics_drop)
+set(source_dirs core common object_placer path_placer road wire measure clutter baker physics_drop collisions albedo)
 
 add_library(${target} SHARED
 	${src}/core/${target}.cpp
 	${src}/core/${target}.h
 	${src}/core/ArtistToolWindow.cpp
 	${src}/core/ArtistToolWindow.h
+	${src}/core/ClusterPaintPresets.cpp
+	${src}/core/ClusterPaintPresets.h
+	${src}/core/ClusterPaintView.cpp
+	${src}/core/ClusterPaintBrush.cpp
+	${src}/core/ClusterPaintBrush.h
+	${src}/core/ClusterPaintView.h
 	${src}/core/Localization.cpp
 	${src}/core/Localization.h
+	${src}/core/ShapeDiagram.cpp
+	${src}/core/ShapeDiagram.h
+	${src}/core/ArtistStyle.cpp
+	${src}/core/ArtistStyle.h
 	${src}/core/UiHelpers.cpp
 	${src}/core/UiHelpers.h
 	${src}/core/UndoActions.cpp
 	${src}/core/UndoActions.h
 	${src}/common/AssetField.cpp
 	${src}/common/AssetField.h
+	${src}/common/ClusterInstances.cpp
+	${src}/common/ClusterInstances.h
 	${src}/common/GeneratedFiles.cpp
 	${src}/common/GeneratedFiles.h
 	${src}/common/NodeData.cpp
 	${src}/common/NodeData.h
 	${src}/baker/BakeCore.cpp
 	${src}/baker/BakeCore.h
+	${src}/baker/BakeOutput.cpp
+	${src}/baker/BakeOutput.h
 	${src}/baker/BakeGpu.cpp
 	${src}/baker/BakeGpu.h
 	${src}/baker/BakerWindow.cpp
@@ -116,6 +130,8 @@ add_library(${target} SHARED
 	${src}/common/AssetLocator.h
 	${src}/common/CurveEditor.cpp
 	${src}/common/CurveEditor.h
+	${src}/common/CurveParent.cpp
+	${src}/common/CurveParent.h
 	${src}/common/Loupe.cpp
 	${src}/common/Loupe.h
 	${src}/common/PlaceableAsset.cpp
@@ -136,11 +152,29 @@ add_library(${target} SHARED
 	${src}/path_placer/PathPlacerPage.h
 	${src}/road/MeshBender.cpp
 	${src}/road/MeshBender.h
+	${src}/road/RoadMask.cpp
+	${src}/road/RoadLayer.cpp
+	${src}/road/RoadLayer.h
+	${src}/road/RoadTerrain.cpp
+	${src}/road/RoadTerrain.h
+	${src}/road/RoadSurfaceEditor.cpp
+	${src}/road/RoadSurfaceEditor.h
+	${src}/road/RoadCutout.cpp
+	${src}/road/RoadCutout.h
 	${src}/road/RoadBuilder.cpp
+	${src}/road/RoadBuilderTerrain.cpp
+	${src}/road/RoadBuilderBend.cpp
+	${src}/road/RoadBuilderGenerate.cpp
+	${src}/road/RoadBuilderData.h
+	${src}/common/PreviewVisibility.h
 	${src}/road/RoadBuilder.h
 	${src}/road/RoadBuilderPage.cpp
+	${src}/road/RoadViewport.cpp
 	${src}/road/RoadBuilderPage.h
+	${src}/road/RoadPresets.cpp
+	${src}/road/RoadPresets.h
 	${src}/wire/WireBuilder.cpp
+	${src}/wire/WireLayout.cpp
 	${src}/wire/WireBuilder.h
 	${src}/wire/WireBuilderPage.cpp
 	${src}/wire/WireBuilderPage.h
@@ -166,11 +200,46 @@ add_library(${target} SHARED
 	${src}/physics_drop/PhysicsShapeFit.h
 	${src}/physics_drop/PhysicsVisibility.cpp
 	${src}/physics_drop/PhysicsVisibility.h
+	${src}/collisions/CollisionShapes.cpp
+	${src}/collisions/CollisionShapes.h
+	${src}/collisions/CollisionsPage.cpp
+	${src}/collisions/CollisionsPage.h
+	${src}/collisions/ShapeScale.cpp
+	${src}/collisions/ShapeScale.h
+	${src}/albedo/AlbedoData.cpp
+	${src}/albedo/AlbedoData.h
+	${src}/albedo/AlbedoOptions.cpp
+	${src}/albedo/AlbedoOptions.h
+	${src}/albedo/ColorMeasurePage.cpp
+	${src}/albedo/ColorMeasurePage.h
+	${src}/albedo/PbrValidatorPage.cpp
+	${src}/albedo/PbrValidatorPage.h
+	${src}/albedo/AlbedoPicker.cpp
+	${src}/albedo/AlbedoPicker.h
+	${src}/albedo/AlbedoScan.cpp
+	${src}/albedo/AlbedoScan.h
 	)
 
 if (ARTIST_TOOL_DEV_PAGES)
 	list(APPEND source_dirs dev)
+	set(regression ${CMAKE_CURRENT_SOURCE_DIR}/tests/regression/native)
+	file(GLOB regression_includes CONFIGURE_DEPENDS "${regression}/*.inl")
+	target_include_directories(${target} PRIVATE ${regression})
+	set_source_files_properties(${regression}/Regression.cpp PROPERTIES
+		COMPILE_DEFINITIONS "ARTIST_REGRESSION_FILE=\"$<TARGET_FILE_NAME:${target}>\"")
 	target_sources(${target} PRIVATE
+		${regression}/Regression.cpp
+		${regression}/EditorTests.cpp
+		${regression_includes}
+		${regression}/Regression.h
+		${regression}/RoadTests.cpp
+		${regression}/ToolTests.cpp
+		${regression}/PhysicsTests.cpp
+		${regression}/DropTests.cpp
+		${regression}/PanelTests.cpp
+		${regression}/AssetTests.cpp
+		${regression}/SettingsTests.cpp
+		${src}/dev/ReloadPolicy.h
 		${src}/dev/IconBrowserPage.cpp
 		${src}/dev/IconBrowserPage.h
 		${src}/dev/UiGalleryPage.cpp
@@ -232,6 +301,24 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 	set(UNIGINE_COMPILER_IS_GNU TRUE)
 endif()
 
+# Ninja matches /showIncludes byte-for-byte. On localized MSVC, CMake can
+# decode the compiler's prefix in the wrong code page and silently record
+# zero dependencies. Probe the raw bytes in the build environment instead.
+if(UNIGINE_COMPILER_IS_MSVC AND CMAKE_GENERATOR MATCHES "^Ninja")
+	set(probe_dir "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/artist_tool_probe")
+	file(MAKE_DIRECTORY "${probe_dir}")
+	file(WRITE "${probe_dir}/probe.h" "")
+	file(WRITE "${probe_dir}/probe.cpp" "#include \"probe.h\"\n")
+	execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /nologo /showIncludes /Zs probe.cpp
+		WORKING_DIRECTORY "${probe_dir}" OUTPUT_VARIABLE includes ERROR_VARIABLE includes
+		RESULT_VARIABLE status ENCODING NONE)
+	if(status EQUAL 0 AND includes MATCHES "([^\r\n]+: +)[A-Za-z]:[/\\\\][^\r\n]*probe.h")
+		set(CMAKE_CL_SHOWINCLUDES_PREFIX "${CMAKE_MATCH_1}")
+	else()
+		message(FATAL_ERROR "Cannot detect MSVC /showIncludes prefix: ${includes}")
+	endif()
+endif()
+
 if (UNIGINE_COMPILER_IS_MSVC)
 	target_compile_definitions(${target}
 		PRIVATE
@@ -241,7 +328,6 @@ if (UNIGINE_COMPILER_IS_MSVC)
 	ProcessorCount(proc_count)
 	target_compile_options(${target}
 		PRIVATE
-		/TP				# Specifies all source files are C++.
 		/FS				# Forces writes to the program database (PDB) file to be serialized through MSPDBSRV.EXE.
 		/fp:fast		# Specifies floating-point behavior.
 		/bigobj			# Increases the number of addressable sections in an .obj file.
@@ -284,3 +370,21 @@ set_target_properties(${target}
 	PDB_OUTPUT_DIRECTORY_RELWITHDEBINFO ${OUTPUT_PLUGIN_DIR}
 	CXX_VISIBILITY_PRESET hidden
 	)
+
+# Kept in the CMake build directory, outside the installed plugin and the project data.
+# A Dev-only source-list edit also changes the shared CMake hash. Regenerate
+# both link stamps even if Ninja has no object to recompile in Release.
+file(GLOB artist_build_scripts "${CMAKE_CURRENT_SOURCE_DIR}/cmake/*.cmake")
+set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS
+	"${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" "${CMAKE_CURRENT_SOURCE_DIR}/artist_tool.json"
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/dev/ReloadPolicy.h" ${artist_build_scripts})
+add_custom_command(TARGET ${target} POST_BUILD
+	COMMAND "${CMAKE_COMMAND}"
+		"-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+		"-DBINARY=$<TARGET_FILE:${target}>"
+		"-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/artist-tool-$<CONFIG>.json"
+		"-DDEV=$<BOOL:${ARTIST_TOOL_DEV_PAGES}>"
+		"-DDOUBLE=$<BOOL:${UNIGINE_DOUBLE}>"
+		"-DSDK=${UNIGINE_SDK_PATH}"
+		-P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RegressionStamp.cmake"
+	VERBATIM)

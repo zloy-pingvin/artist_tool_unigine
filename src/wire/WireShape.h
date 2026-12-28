@@ -87,6 +87,8 @@ struct WireLook
 	float thickness{0.05f};
 	// The sides of a tube.
 	int sides{4};
+	bool ribbon_center_edge{false};
+	float ribbon_bend{0.0f};
 	// The length of the wire one repeat of the texture takes, in units.
 	float uv_length{1.0f};
 	// Repeats of the texture across a strip, around a tube.
@@ -94,6 +96,8 @@ struct WireLook
 	// How the texture is turned on the wire, in degrees, as on a road: 0 - the wire goes
 	// along V, 90 - along U (a wire drawn in the texture from left to right).
 	float uv_rotation{0.0f};
+
+	bool hasRibbonBend() const { return shape == WIRE_SHAPE_RIBBON && ribbon_center_edge && ribbon_bend != 0.0f; }
 };
 
 // Adds the geometry of a wire of a strip shape or a tube to the surface of the mesh, the
@@ -119,6 +123,6 @@ int wireTriangles(const WireSpan &span, const WireLook &look);
 
 // The wire with 'factor' times fewer segments, for a LOD: every 'factor'-th joint of it
 // is kept, its ends, and where it starts and stops lying on the ground.
-WireSpan simplifyWire(const WireSpan &span, int factor);
+WireSpan simplifyWire(const WireSpan &span, int factor, bool keep_middle = false);
 
 } // namespace ArtistTool

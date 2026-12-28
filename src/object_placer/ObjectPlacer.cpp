@@ -114,12 +114,20 @@ ObjectPlacer::~ObjectPlacer()
 {
 	on_changed = nullptr;
 	on_message = nullptr;
-	setEnabled(false);
+	shutdown();
 }
 
-QString ObjectPlacer::kindLabel(AssetKind kind)
+void ObjectPlacer::shutdown()
 {
-	return ArtistTool::kindLabel(kind);
+	// The held object has not been submitted to the editor. On DLL unload it
+	// must be discarded without pushing CreateNodesAction into Undo.
+	if (drag_node_ && !drag_node_.isDeleted())
+	{
+		drag_node_->setSaveToWorldEnabledRecursive(false);
+		drag_node_.deleteLater();
+	}
+	drag_node_ = NodePtr();
+	setEnabled(false);
 }
 
 void ObjectPlacer::updateAssetFromSelection()
@@ -231,7 +239,7 @@ bool ObjectPlacer::eventFilter(QObject *watched, QEvent *event)
 			// Track the viewport under the mouse and show there that the tool is on.
 			if (watched != hover_viewport_)
 			{
-				if (QWidget *viewport = find_viewport_widget(watched))
+				if (QWidget *viewport = findViewportWidget(watched))
 				{
 					if (hover_viewport_)
 						hover_viewport_->unsetCursor();
@@ -265,14 +273,14 @@ bool ObjectPlacer::eventFilter(QObject *watched, QEvent *event)
 			if (mouse->modifiers() & Qt::AltModifier)
 				break;
 
-			QWidget *viewport = find_viewport_widget(watched);
+			QWidget *viewport = findViewportWidget(watched);
 			if (!viewport)
 			{
 				log_ignored_click(watched);
 				break;
 			}
 
-			place(viewport, viewport->mapFromGlobal(mouse->globalPosition()));
+			place(pick(viewport, viewport->mapFromGlobal(mouse->globalPosition())));
 			swallow_release_ = true;
 			return true;
 		}
@@ -293,7 +301,7 @@ bool ObjectPlacer::eventFilter(QObject *watched, QEvent *event)
 			// Quick asset change of the editor. Works over a viewport, held or not.
 			if (wheel->modifiers() & Qt::ShiftModifier)
 			{
-				if (!holding && !find_viewport_widget(watched))
+				if (!holding && !findViewportWidget(watched))
 					break;
 				if (delta != 0)
 					switch_asset(delta > 0 ? -1 : 1);
@@ -317,7 +325,7 @@ bool ObjectPlacer::eventFilter(QObject *watched, QEvent *event)
 			if (swallow_release_ && watched->isWidgetType())
 			{
 				swallow_release_ = false;
-				return find_viewport_widget(watched) != nullptr;
+				return findViewportWidget(watched) != nullptr;
 			}
 			break;
 
@@ -326,11 +334,6 @@ bool ObjectPlacer::eventFilter(QObject *watched, QEvent *event)
 	}
 
 	return false;
-}
-
-QWidget *ObjectPlacer::find_viewport_widget(QObject *watched) const
-{
-	return findViewportWidget(watched);
 }
 
 // Which widget got a click the tool did not take - written to the editor console to
@@ -392,7 +395,7 @@ void ObjectPlacer::update_cursor()
 	if (!viewport)
 	{
 		if (QWidget *widget = QApplication::widgetAt(mouse))
-			viewport = find_viewport_widget(widget);
+			viewport = findViewportWidget(widget);
 	}
 
 	// The object dropped by the press that is still held follows the mouse. The
@@ -615,10 +618,9 @@ void ObjectPlacer::remove_cursor()
 	cursor_ = ObjectMeshDynamicPtr();
 }
 
-bool ObjectPlacer::place(QWidget *viewport, const QPointF &position)
+bool ObjectPlacer::place(const Hit &hit)
 {
 	// The disc under the mouse is shown for the same hit: red or no disc - no object.
-	const Hit hit = pick(viewport, position);
 	if (!hit.found || !hit.allowed)
 		return false;
 

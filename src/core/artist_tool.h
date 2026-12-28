@@ -2,12 +2,14 @@
 
 #include <editor/UniginePlugin.h>
 #include <QObject>
+#include <UnigineEvent.h>
 
 class QAction;
 
 namespace ArtistTool
 {
 class ArtistToolWindow;
+class ClusterPaintPresets;
 class AssetBrowserJump;
 class AssetLocator;
 }
@@ -29,8 +31,10 @@ public slots:
 	void showWindow();
 
 private:
+	Unigine::EventConnections world_connections_;
 	QAction *action_{nullptr};
 	ArtistTool::ArtistToolWindow *window_{nullptr};
+	ArtistTool::ClusterPaintPresets *cluster_presets_{nullptr};
 	// The hotkey and the context menu item that go from a node to its asset.
 	ArtistTool::AssetLocator *asset_locator_{nullptr};
 	// The button of the select dialogs that goes to the folder of the Asset Browser.
